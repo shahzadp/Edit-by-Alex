@@ -912,6 +912,12 @@ object VideoTranscoder {
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
+            val encPeak = if (samples.isNotEmpty()) {
+                AudioMixdown.probeAac(
+                    encoder.trackFormat, samples[samples.size / 3].bytes
+                )
+            } else -1
+            report.append(" encPeak=").append(encPeak)
             report.append("total=").append(samples.size)
             if (samples.isNotEmpty()) {
                 report.append(" pts=").append(samples.first().presentationTimeUs)
