@@ -42,10 +42,6 @@ object VideoTranscoder {
     private const val BLACK_Y: Byte = 16
     private const val NEUTRAL_UV: Byte = 128.toByte()
 
-    /** Short readout of the last audio mix, surfaced in the save message. */
-    @Volatile
-    var lastAudioReport: String = ""
-
     suspend fun stitch(
         context: Context,
         clips: List<TimelineClip>,
@@ -112,7 +108,6 @@ object VideoTranscoder {
         val audio = if (active.any { AudioMixdown.hasAudioTrack(context, it.sourcePath) }) {
             buildAudio(context, active)
         } else {
-            lastAudioReport = "audio no-source-track"
             Mixdown(null, emptyList())
         }
 
@@ -180,9 +175,6 @@ object VideoTranscoder {
             drainEncoder(encoder, sink, info, endOfStream = true)
             // Write anything still queued once the muxer is definitely running.
             flushAudio(Long.MAX_VALUE)
-            lastAudioReport += " written=${sink.audioWritten} pre=${sink.audioDropPreStart}" +
-                " noTrack=${sink.audioDropNoTrack} pts=${sink.audioDropPts}"
-            android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
 
             if (!sink.started) throw IllegalStateException("No video frames were encoded")
             sink.report()
@@ -390,14 +382,6 @@ object VideoTranscoder {
         private var lastVideoPts = Long.MIN_VALUE
         private var lastAudioPts = Long.MIN_VALUE
         private var droppedFrames = 0
-        var audioWritten = 0
-            private set
-        var audioDropPreStart = 0
-            private set
-        var audioDropNoTrack = 0
-            private set
-        var audioDropPts = 0
-            private set
 
         var started = false
             private set
@@ -428,24 +412,15 @@ object VideoTranscoder {
         }
 
         fun writeAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-            if (!started) {
-                audioDropPreStart++
-                return
-            }
-            if (audioTrack < 0) {
-                audioDropNoTrack++
-                return
-            }
-            // Never discard an audio packet. MediaMuxer rejects repeated or
-            // backwards timestamps, so nudge instead of dropping — a packet
-            // late by a few microseconds is always better than a silent gap.
+            if (!started || audioTrack < 0) return
+            // MediaMuxer rejects repeated or backwards timestamps. Nudge
+            // instead of dropping — a packet late by a microsecond is better
+            // than a gap in the track.
             if (info.presentationTimeUs <= lastAudioPts) {
-                audioDropPts++
                 info.presentationTimeUs = lastAudioPts + 1
             }
             lastAudioPts = info.presentationTimeUs
             muxer!!.writeSampleData(audioTrack, buffer, info)
-            audioWritten++
         }
 
         fun report() {
@@ -868,7 +843,6 @@ object VideoTranscoder {
     private fun buildAudio(context: Context, clips: List<TimelineClip>): Mixdown {
         val encoder = runCatching { AacEncoder() }.getOrElse {
             android.util.Log.w("EBX-TRANSCODE", "no audio encoder: ${it.message}")
-            lastAudioReport = "audio no-encoder"
             return Mixdown(null, emptyList())
         }
         return try {
@@ -889,7 +863,6 @@ object VideoTranscoder {
                 encodedPackets++
                 samples.add(AudioSample(bytes, pts))
             }
-            val report = StringBuilder("audio ")
             for ((index, clip) in clips.withIndex()) {
                 val first = samples.size
                 var chunks = 0
@@ -899,37 +872,19 @@ object VideoTranscoder {
                         collect(buffer, info)
                     }
                 }
-                val encoded = samples.size - first
-                report.append("c$index=").append(stats.frames).append('f')
-                    .append('/').append(stats.peak).append('p')
-                    .append('/').append(encoded).append('s').append(' ')
                 android.util.Log.w(
                     "EBX-TRANSCODE",
                     "audio clip $index window=${clip.startUs}..${clip.endUs} " +
                         "chunks=$chunks pcmFrames=${stats.frames} peak=${stats.peak} " +
-                        "encoded=$encoded"
+                        "encoded=${samples.size - first}"
                 )
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
-            val encPeak = if (samples.isNotEmpty()) {
-                AudioMixdown.probeAac(
-                    encoder.trackFormat, samples[samples.size / 3].bytes
-                )
-            } else -1
-            report.append(" encPeak=").append(encPeak)
-            report.append("total=").append(samples.size)
-            if (samples.isNotEmpty()) {
-                report.append(" pts=").append(samples.first().presentationTimeUs)
-                    .append("..").append(samples.last().presentationTimeUs)
-            }
-            lastAudioReport = report.toString()
-            android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
             if (samples.isEmpty()) Mixdown(null, emptyList())
             else Mixdown(encoder.trackFormat, samples)
         } catch (t: Throwable) {
             android.util.Log.w("EBX-TRANSCODE", "audio mixdown failed: ${t.message}")
-            lastAudioReport = "audio failed: ${t.javaClass.simpleName}"
             Mixdown(null, emptyList())
         } finally {
             encoder.release()

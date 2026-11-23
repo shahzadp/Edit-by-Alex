@@ -300,60 +300,6 @@ internal object AudioMixdown {
         }
         return out
     }
-
-    /**
-     * Decodes one encoded packet and returns the loudest decoded sample.
-     * This distinguishes "the AAC encoder produced silence" from "the muxer
-     * or player dropped the track" without needing a logcat connection.
-     * -1 means no decoder could be created, -2 means it could not be fed.
-     */
-    fun probeAac(format: MediaFormat, packet: ByteArray): Int {
-        val decoder = runCatching {
-            MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        }.getOrElse { return -1 }
-        return try {
-            decoder.configure(format, null, null, 0)
-            decoder.start()
-            val input = decoder.dequeueInputBuffer(1_000_000L)
-            if (input < 0) return -2
-            val inputBuffer = decoder.getInputBuffer(input) ?: return -2
-            inputBuffer.clear()
-            inputBuffer.put(packet)
-            decoder.queueInputBuffer(input, 0, packet.size, 0, 0)
-
-            val info = MediaCodec.BufferInfo()
-            var peak = 0
-            var polls = 0
-            while (polls < 20 && peak == 0) {
-                polls++
-                when (val out = decoder.dequeueOutputBuffer(info, 100_000L)) {
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> continue
-                    in 0..Int.MAX_VALUE -> {
-                        if (info.size > 0) {
-                            val buffer = decoder.getOutputBuffer(out) ?: break
-                            buffer.position(info.offset)
-                            val count = min(info.size / 2, buffer.remaining() / 2)
-                            var i = 0
-                            while (i < count) {
-                                val value = buffer.short.toInt()
-                                val magnitude = if (value < 0) -value else value
-                                if (magnitude > peak) peak = magnitude
-                                i++
-                            }
-                        }
-                        decoder.releaseOutputBuffer(out, false)
-                    }
-                    else -> break
-                }
-            }
-            peak
-        } catch (_: Throwable) {
-            -3
-        } finally {
-            runCatching { decoder.stop() }
-            runCatching { decoder.release() }
-        }
-    }
 }
 
 /** AAC-LC encoder that always emits 48 kHz stereo, one chunk at a time. */
