@@ -41,6 +41,8 @@ import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.core.TimelineClipKind
 import com.alex.photoeditor.core.VideoDraft
 import com.alex.photoeditor.core.VideoDraftStore
+import com.alex.photoeditor.core.VideoExportJob
+import com.alex.photoeditor.core.VideoExportService
 import com.alex.photoeditor.core.VideoStore
 import com.alex.photoeditor.core.VideoTranscoder
 import com.alex.photoeditor.ui.components.CropSelection
@@ -48,6 +50,7 @@ import com.alex.photoeditor.ui.components.toCropRect
 import com.alex.photoeditor.ui.components.toSelection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
@@ -544,60 +547,70 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var mediaRefreshToken by mutableStateOf(0)
         private set
 
-    /** Stitches if needed, then writes the video into the device gallery. */
+    /** 0..1 while the transcoder is running, for the in-app progress panel. */
+    var saveProgress by mutableStateOf(0f)
+        private set
+
+    private var exportObserver: Job? = null
+    private var lastExportToken = 0L
+
+    init {
+        // Returning to a still-running export after the editor was closed.
+        if (VideoExportService.state.value.running) {
+            isSavingVideo = true
+            saveProgress = VideoExportService.state.value.progress
+            lastExportToken = VideoExportService.state.value.token
+            watchExport()
+        }
+    }
+
+    /** Mirrors the export service into editor state, reacting once per result. */
+    private fun watchExport() {
+        exportObserver?.cancel()
+        exportObserver = viewModelScope.launch {
+            VideoExportService.state.collect { state ->
+                if (state.running) {
+                    isSavingVideo = true
+                    saveProgress = state.progress
+                } else if (state.completed && state.token != lastExportToken) {
+                    lastExportToken = state.token
+                    isSavingVideo = false
+                    saveProgress = if (state.success) 1f else state.progress
+                    if (state.success) mediaRefreshToken++
+                    statusMessage = state.message
+                    cancel()
+                }
+            }
+        }
+    }
+
+    /** Exports through a foreground service so the save survives leaving the editor. */
     fun saveVideoToGallery() {
         if (isSavingVideo || videoClips.isEmpty()) return
-        viewModelScope.launch {
-            isSavingVideo = true
-            val app = getApplication<Application>()
-            android.util.Log.w("EBX-SAVE", "saveVideoToGallery start clips=${videoClips.size} source=$videoSourcePath")
-            var failure: Throwable? = null
-            // Always export through the transcoder: a single trimmed clip still
-            // has to be cut, and its source file may no longer exist even
-            // though the timeline (and preview) is valid.
-            val out = File(app.cacheDir, "saved_${System.currentTimeMillis()}.mp4")
-            val encoded = VideoTranscoder.stitch(app, videoClips, out)
-            android.util.Log.w(
-                "EBX-SAVE",
-                "transcode ok=${encoded.isSuccess} bytes=${out.length()} " +
-                    "err=${encoded.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message}" }}"
-            )
-            val file: File? = when {
-                encoded.isFailure -> {
-                    failure = encoded.exceptionOrNull()
-                    null
-                }
-                // Never report success for a file whose video track only
-                // decodes to black frames.
-                !VideoStore.hasVisibleFrame(out) -> {
-                    android.util.Log.e("EBX-SAVE", "export decoded to black frames")
-                    failure = IllegalStateException("the exported video came out black")
-                    out.delete()
-                    null
-                }
-                else -> out
-            }
-            if (file == null) {
-                val detail = failure?.let {
-                    it.message?.take(120) ?: it.javaClass.simpleName
-                } ?: "unknown error"
-                android.util.Log.w("EBX-SAVE", "FAILED to prepare: $detail", failure)
-                statusMessage = "Could not prepare the video: $detail"
+        val app = getApplication<Application>()
+        val clips = videoClips.toList()
+        isSavingVideo = true
+        saveProgress = 0f
+        lastExportToken = VideoExportService.state.value.token
+        watchExport()
+
+        // A few OEM firmwares refuse foreground-service starts in some states.
+        // The same job then runs on the app's own coroutine scope instead.
+        if (!VideoExportService.start(app, clips)) {
+            viewModelScope.launch {
+                android.util.Log.w("EBX-SAVE", "export service unavailable; using in-app export")
+                val result = VideoExportJob.run(app, clips) { saveProgress = it }
                 isSavingVideo = false
-                return@launch
-            }
-            val name = "Edit_by_Alex_" +
-                java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
-                    .format(java.util.Date())
-            val uri = runCatching { exporter.saveVideoToGallery(file, name) }
-                .onFailure {
-                    android.util.Log.e("EBX-SAVE", "gallery write failed", it)
+                saveProgress = if (result.isSuccess) 1f else saveProgress
+                if (result.isSuccess) mediaRefreshToken++
+                statusMessage = if (result.isSuccess) {
+                    "Video saved to gallery"
+                } else {
+                    "Could not save the video: " +
+                        (result.exceptionOrNull()?.message?.take(100) ?: "unknown error")
                 }
-                .getOrNull()
-            android.util.Log.w("EBX-SAVE", "gallery uri=$uri fileLen=${file.length()} name=$name")
-            if (uri != null) mediaRefreshToken++
-            statusMessage = if (uri != null) "Video saved to gallery" else "Could not save the video"
-            isSavingVideo = false
+                exportObserver?.cancel()
+            }
         }
     }
 

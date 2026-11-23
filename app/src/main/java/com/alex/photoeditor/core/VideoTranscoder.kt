@@ -45,11 +45,12 @@ object VideoTranscoder {
     suspend fun stitch(
         context: Context,
         clips: List<TimelineClip>,
-        output: File
+        output: File,
+        onProgress: (Float) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         try {
-            Result.success(transcode(context, clips, output)).also {
+            Result.success(transcode(context, clips, output, onProgress)).also {
                 android.util.Log.w(
                     "EBX-TRANSCODE",
                     "export took ${System.currentTimeMillis() - startedAt} ms"
@@ -75,7 +76,8 @@ object VideoTranscoder {
     private suspend fun transcode(
         context: Context,
         clips: List<TimelineClip>,
-        output: File
+        output: File,
+        onProgress: (Float) -> Unit
     ): File {
         val active = clips.filter { it.durationUs > 0L }
         if (active.isEmpty()) throw IllegalStateException("The timeline is empty")
@@ -89,7 +91,10 @@ object VideoTranscoder {
         if (active.size == 1 && active.first().startUs <= 0L && first.durationUs > 0L &&
             active.first().endUs >= first.durationUs - 40_000L
         ) {
-            return VideoStitcher.stitch(context, active, output).getOrThrow()
+            onProgress(0.35f)
+            val result = VideoStitcher.stitch(context, active, output).getOrThrow()
+            onProgress(1f)
+            return result
         }
 
         // When every clip uses the same rotation, encode in coded orientation
@@ -109,6 +114,24 @@ object VideoTranscoder {
             buildAudio(context, active)
         } else {
             Mixdown(null, emptyList())
+        }
+        onProgress(0.05f)
+
+        // Frame-level progress. The notification and the in-app panel both
+        // read these values; only whole percents are published to avoid a
+        // flow of updates for every decoded frame.
+        val totalFrames = active.sumOf {
+            (it.durationUs / 1_000_000.0 * FRAME_RATE).toLong()
+        }.coerceAtLeast(1L)
+        var framesDone = 0L
+        var lastPercent = -1
+        fun frameDone() {
+            framesDone++
+            val percent = (framesDone * 100 / totalFrames).toInt().coerceAtMost(100)
+            if (percent != lastPercent) {
+                lastPercent = percent
+                onProgress(0.05f + percent / 100f * 0.92f)
+            }
         }
 
         val encoderChoice = encoderSetup(encW, encH, bitRateFor(encW, encH, first.bitRate))
@@ -147,7 +170,8 @@ object VideoTranscoder {
                 val clipStartedAt = System.currentTimeMillis()
                 val clipRotation = if (sharedRotation) 0 else probes[clip.sourcePath]?.rotation ?: 0
                 val frames = encodeClip(
-                    context, clip, offsetUs, encoder, sink, packer, info, clipRotation
+                    context, clip, offsetUs, encoder, sink, packer, info, clipRotation,
+                    onFrame = ::frameDone
                 )
                 if (frames == 0) {
                     throw IllegalStateException("One of the clips has no usable frames")
@@ -182,6 +206,7 @@ object VideoTranscoder {
             if (output.length() == 0L) {
                 throw IllegalStateException("No video data was written")
             }
+            onProgress(0.98f)
             android.util.Log.w(
                 "EBX-TRANSCODE",
                 "done bytes=${output.length()} durationUs=$offsetUs"
@@ -203,7 +228,8 @@ object VideoTranscoder {
         sink: Sink,
         packer: FramePacker,
         info: MediaCodec.BufferInfo,
-        rotation: Int
+        rotation: Int,
+        onFrame: () -> Unit
     ): Int {
         val extractor = MediaExtractor()
         val descriptor = context.contentResolver.openFileDescriptor(
@@ -275,6 +301,7 @@ object VideoTranscoder {
                             packer.pack(image, rotation)
                             image.close()
                             frames++
+                            onFrame()
                             feedEncoder(
                                 encoder, packer, offsetUs + (sourcePts - clip.startUs), sink, info
                             )

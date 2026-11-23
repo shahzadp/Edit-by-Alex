@@ -15,6 +15,11 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
+    <!-- Video saves keep running in a foreground service with a visible
+         progress notification, including when the editor is closed. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="Edit by Alex"
@@ -50,6 +55,13 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+
+        <!-- Encoding runs here so a save survives closing the editor or
+             locking the screen. Android 14+ requires the mediaProcessing type. -->
+        <service
+            android:name=".core.VideoExportService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProcessing" />
 
         <!-- Grants temporary read access when sharing an exported image. -->
         <provider

@@ -1,5 +1,6 @@
 package com.alex.photoeditor.ui.screens
 
+import android.Manifest
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
@@ -7,6 +8,13 @@ import android.net.Uri
 import android.os.Build
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -87,6 +95,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
+/** Small, rotating distractions for the wait while a frame-exact export runs. */
+private val SAVING_TIPS = listOf(
+    "Tip: drag a clip's edge on the filmstrip to trim it.",
+    "Tip: reorder clips by dragging them left or right.",
+    "Every cut is encoded frame by frame so the saved file matches this preview.",
+    "Audio from both clips is mixed into one clean 48 kHz stereo track.",
+    "Encoding is the slowest part of a precise export — it is worth the wait."
+)
+
 /**
  * Video editor: a precise player over a DaVinci-style strip of real frames.
  * Clips are split at the playhead, reordered by dragging, and stitched into
@@ -110,6 +127,25 @@ fun VideoEditorScreen(
     var scrubbing by remember { mutableStateOf(false) }
     var videoAspect by remember { mutableStateOf(16f / 9f) }
     var saveMenuOpen by remember { mutableStateOf(false) }
+
+    // Upgrades skipped onboarding, so ask for notifications once at the first
+    // save. The export starts either way; a denied notification is not fatal.
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        NotificationAskPrefs.markAsked(context)
+        android.util.Log.w("EBX-SAVE", "notification permission granted=$granted")
+        vm.saveVideoToGallery()
+    }
+    fun requestSave() {
+        if (!hasNotificationPermission(context) && !NotificationAskPrefs.asked(context)) {
+            NotificationAskPrefs.markAsked(context)
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            vm.saveVideoToGallery()
+        }
+    }
+
     var activeSegment by remember { mutableStateOf(0) }
     var pendingStartUs by remember { mutableStateOf(0L) }
     var pendingAutoPlay by remember { mutableStateOf(false) }
@@ -363,7 +399,7 @@ fun VideoEditorScreen(
                         enabled = !vm.isSavingVideo,
                         onClick = {
                             saveMenuOpen = false
-                            vm.saveVideoToGallery()
+                            requestSave()
                         }
                     )
                     DropdownMenuItem(
@@ -377,24 +413,69 @@ fun VideoEditorScreen(
             }
         }
 
-        // Visible feedback while the video is being encoded and written.
+        // Saving runs in a foreground service. Staying here shows live progress
+        // and a rotating tip; leaving the app shows the same progress in the
+        // notification.
         if (vm.isSavingVideo) {
+            var tipIndex by remember { mutableStateOf(0) }
+            LaunchedEffect(Unit) {
+                while (true) {
+                    delay(4500)
+                    tipIndex = (tipIndex + 1) % SAVING_TIPS.size
+                }
+            }
+            val pulse by rememberInfiniteTransition(label = "savingPulse").animateFloat(
+                initialValue = 0.35f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(tween(850), RepeatMode.Reverse),
+                label = "pulse"
+            )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(18.dp))
                     .background(MaterialTheme.colorScheme.primaryContainer)
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
-                Text(
-                    "Saving video…",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = pulse))
+                    )
+                    Spacer(Modifier.width(9.dp))
+                    Text(
+                        "Saving your video…",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "${(vm.saveProgress * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 LinearProgressIndicator(
+                    progress = { vm.saveProgress.coerceIn(0f, 1f) },
                     color = MaterialTheme.colorScheme.primary,
                     trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.2f),
                     modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    SAVING_TIPS[tipIndex],
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "You can close the app — we'll notify you when it's saved.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
                 )
             }
         }

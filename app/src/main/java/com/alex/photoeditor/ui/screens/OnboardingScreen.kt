@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GetApp
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -77,8 +78,32 @@ internal fun canInstallApks(context: Context): Boolean =
         context.packageManager.canRequestPackageInstalls()
 
 /**
- * Shown on first launch only. Both permissions are opened in system settings
- * (special permissions, not runtime dialogs), so statuses are re-checked when
+ * One-time notification ask for devices that finished onboarding before this
+ * permission existed. Marked before showing, so it is never shown twice.
+ */
+object NotificationAskPrefs {
+    private const val KEY = "notifications_asked_once"
+
+    fun asked(context: Context): Boolean =
+        context.getSharedPreferences("edit_by_alex_onboarding", Context.MODE_PRIVATE)
+            .getBoolean(KEY, false)
+
+    fun markAsked(context: Context) {
+        context.getSharedPreferences("edit_by_alex_onboarding", Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY, true).apply()
+    }
+}
+
+/** Android 13+ gates notifications, which report background video saves. */
+internal fun hasNotificationPermission(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(
+            context, Manifest.permission.POST_NOTIFICATIONS
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+/**
+ * Shown on first launch only. Storage and install access open in system
+ * settings; notifications use one runtime dialog. Statuses are re-checked when
  * the app returns to the foreground.
  */
 @Composable
@@ -86,10 +111,15 @@ fun OnboardingScreen(onFinished: () -> Unit) {
     val context = LocalContext.current
     var storageGranted by remember { mutableStateOf(hasAllFilesAccess(context)) }
     var installGranted by remember { mutableStateOf(canInstallApks(context)) }
+    var notificationsGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
 
     val legacyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { result -> storageGranted = result }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { result -> notificationsGranted = result }
 
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle) {
@@ -97,6 +127,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
             if (event == Lifecycle.Event.ON_START) {
                 storageGranted = hasAllFilesAccess(context)
                 installGranted = canInstallApks(context)
+                notificationsGranted = hasNotificationPermission(context)
             }
         }
         lifecycle.addObserver(observer)
@@ -154,7 +185,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "Two system permissions let the app browse your files and install APKs you find. You'll only be asked once.",
+                "These permissions let the app browse your files, install APKs you find and report background video saves. You'll only be asked once.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -182,6 +213,17 @@ fun OnboardingScreen(onFinished: () -> Unit) {
                 buttonLabel = "Allow in settings",
                 onClick = ::openInstallSettings
             )
+            Spacer(Modifier.height(12.dp))
+            PermissionCard(
+                granted = notificationsGranted,
+                icon = Icons.Filled.Notifications,
+                title = "Notifications",
+                description = "Shows progress and the finished result while a video saves in the background. Optional.",
+                buttonLabel = "Allow",
+                onClick = {
+                    notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            )
             Spacer(Modifier.height(28.dp))
             Button(
                 onClick = {
@@ -196,7 +238,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
             if (!storageGranted || !installGranted) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Grant both permissions above to continue.",
+                    "Grant storage and install access to continue. Notifications are optional.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

@@ -1,0 +1,57 @@
+package com.alex.photoeditor.core
+
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * The actual export, shared by the foreground service and the in-app fallback.
+ * The caller owns the progress reporting and the notification; this object only
+ * turns a timeline into a file in the gallery.
+ */
+object VideoExportJob {
+
+    suspend fun run(
+        context: Context,
+        clips: List<TimelineClip>,
+        onProgress: (Float) -> Unit
+    ): Result<Uri> = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val output = File(app.cacheDir, "saved_${System.currentTimeMillis()}.mp4")
+        try {
+            val encoded = VideoTranscoder.stitch(app, clips, output, onProgress)
+            if (encoded.isFailure) {
+                return@withContext Result.failure(
+                    encoded.exceptionOrNull()
+                        ?: IllegalStateException("The video could not be encoded")
+                )
+            }
+            // Never claim success for a file whose video track is undecodable.
+            if (!VideoStore.hasVisibleFrame(output)) {
+                return@withContext Result.failure(
+                    IllegalStateException("the exported video came out black")
+                )
+            }
+            onProgress(0.99f)
+            val name = "Edit_by_Alex_" +
+                SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val uri = Exporter(app).saveVideoToGallery(output, name)
+            if (uri == null) {
+                Result.failure(IllegalStateException("Could not write the video to the gallery"))
+            } else {
+                onProgress(1f)
+                Result.success(uri)
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
+        } finally {
+            // The gallery already holds a copy; the staging file is pure waste.
+            output.delete()
+        }
+    }
+}
