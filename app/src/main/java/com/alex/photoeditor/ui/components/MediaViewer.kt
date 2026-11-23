@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.util.Log
@@ -19,6 +20,7 @@ import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -70,6 +72,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -86,8 +89,8 @@ import kotlinx.coroutines.withContext
  *
  * Mirrors what a gallery app opens into: swipe between items of the same tab,
  * pinch-zoom photos, play videos and audio in place. The top bar carries the
- * three honest actions — Share, Edit (images only, hands the tag to the
- * editor) and Info; a close action is Back.
+ * three honest actions — Share, Edit (hands images to the photo editor and
+ * videos to the video editor) and Info; a close action is Back.
  *
  * Video and audio play through the platform player rather than a bundled one:
  * every format the device can play is playable here for free.
@@ -97,7 +100,8 @@ fun MediaViewer(
     items: List<MediaItem>,
     initialIndex: Int,
     onDismiss: () -> Unit,
-    onEditPhoto: (Uri) -> Unit
+    onEditPhoto: (Uri) -> Unit,
+    onEditVideo: (Uri) -> Unit = {}
 ) {
     val context = LocalContext.current
     val pagerState = rememberPagerState(
@@ -186,6 +190,14 @@ fun MediaViewer(
                         name = "Edit in editor",
                         icon = Icons.Filled.Edit,
                         onClick = { onEditPhoto(item.uri) },
+                        tint = Color.White
+                    )
+                }
+                if (item.kind == MediaKind.VIDEO) {
+                    NamedActionIconButton(
+                        name = "Edit video",
+                        icon = Icons.Filled.Edit,
+                        onClick = { onEditVideo(item.uri) },
                         tint = Color.White
                     )
                 }
@@ -356,6 +368,7 @@ private fun VideoPage(
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
     var scrubPosition by remember(item.id) { mutableStateOf<Float?>(null) }
+    var aspect by remember(item.id) { mutableStateOf(16f / 9f) }
 
     // Poll position only while playing; a sleeping Compose screen should not
     // burn frames reading a player it is not watching.
@@ -391,22 +404,32 @@ private fun VideoPage(
     }
 
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        AndroidView(
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    // VideoView does not letterbox for you: it measures itself at
-                    // the video's pixel size, which overflows the screen on a
-                    // large capture. Size it in onPrepared instead, once the
-                    // true dimensions are known, scaling to the full width.
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    )
-                    setVideoURI(item.uri)
-                    setOnPreparedListener { mp ->
-                        prepared = true
-                        duration = mp.duration.toLong()
-                        mp.isLooping = false
+        // Fit the frame to the *actual* pager cell, not the screen width.
+        // Using displayMetrics here is what squeezed tall videos and only
+        // corrected itself after the activity was recreated.
+        BoxWithConstraints(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            val fittedW: androidx.compose.ui.unit.Dp
+            val fittedH: androidx.compose.ui.unit.Dp
+            if (maxWidth / maxHeight > aspect) {
+                fittedH = maxHeight
+                fittedW = maxHeight * aspect
+            } else {
+                fittedW = maxWidth
+                fittedH = maxWidth / aspect
+            }
+            val density = LocalDensity.current
+            val fittedWpx = with(density) { fittedW.roundToPx() }
+            val fittedHpx = with(density) { fittedH.roundToPx() }
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        setVideoURI(item.uri)
+                        setOnPreparedListener { mp ->
+                            prepared = true
+                            duration = mp.duration.toLong()
+                            mp.isLooping = false
+                            // Never stretch the picture to fill our box.
+                            mp.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
                         // Opening a video is a request to watch it: start
                         // immediately rather than waiting for a tap.
                         mp.start()
@@ -414,13 +437,26 @@ private fun VideoPage(
                         val videoW = mp.videoWidth
                         val videoH = mp.videoHeight
                         if (videoW > 0 && videoH > 0) {
-                            val parentWidth = ctx.resources.displayMetrics.widthPixels
-                            val scaledHeight = (parentWidth.toFloat() * videoH / videoW).toInt()
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                scaledHeight
-                            )
-                            requestLayout()
+                            // MediaPlayer reports the *encoded* dimensions.
+                            // A portrait video shot with a rotation flag is
+                            // encoded landscape, so without this the frame is
+                            // fitted into a wide box and looks squeezed.
+                            val rotation = runCatching {
+                                val retriever = MediaMetadataRetriever()
+                                try {
+                                    retriever.setDataSource(context, item.uri)
+                                    retriever.extractMetadata(
+                                        MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                                    )?.toIntOrNull() ?: 0
+                                } finally {
+                                    retriever.release()
+                                }
+                            }.getOrDefault(0)
+                            aspect = if (rotation == 90 || rotation == 270) {
+                                videoH.toFloat() / videoW.toFloat()
+                            } else {
+                                videoW.toFloat() / videoH.toFloat()
+                            }
                         }
                     }
                     setOnCompletionListener {
@@ -433,9 +469,14 @@ private fun VideoPage(
                     }
                     videoView = this
                 }
-            },
-            modifier = Modifier.fillMaxWidth()
-        )
+                },
+                update = { view ->
+                    view.layoutParams = ViewGroup.LayoutParams(fittedWpx, fittedHpx)
+                    view.requestLayout()
+                },
+                modifier = Modifier.width(fittedW).height(fittedH)
+            )
+        }
 
         // Tap the frame toggles playback; the controls stay out of the way
         // otherwise.

@@ -339,7 +339,10 @@ private fun PdfView(item: MediaItem) {
     var offset by remember(item.uri, pageIndex) { mutableStateOf(Offset.Zero) }
     val transformState = rememberTransformableState { zoom, pan, _ ->
         scale = (scale * zoom).coerceIn(1f, 6f)
-        offset = if (scale > 1f) offset + pan * scale else Offset.Zero
+        // Pan is in screen pixels already. Multiplying by `scale` made the
+        // document shoot around the moment you zoomed in; keeping it 1:1
+        // makes movement feel the same at every zoom level.
+        offset = if (scale > 1f) offset + pan else Offset.Zero
     }
     LaunchedEffect(item.uri, pageIndex) {
         scale = 1f

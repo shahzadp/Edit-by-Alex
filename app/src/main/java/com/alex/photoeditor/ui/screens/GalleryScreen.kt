@@ -215,10 +215,12 @@ private fun prefs(context: Context) =
 @Composable
 fun GalleryScreen(
     onEditPhoto: (Uri) -> Unit,
+    onEditVideo: (Uri) -> Unit = {},
     resumeViewerUri: Uri? = null,
     onViewerResumeConsumed: () -> Unit = {},
     startTab: GalleryTab? = null,
-    onStartTabConsumed: () -> Unit = {}
+    onStartTabConsumed: () -> Unit = {},
+    mediaRefreshToken: Int = 0
 ) {
     // Storage is gated for the whole app by AllFilesGate in MainActivity;
     // reaching this composable means access is already granted, and MediaStore
@@ -234,6 +236,11 @@ fun GalleryScreen(
             vm.selectTab(startTab)
             onStartTabConsumed()
         }
+    }
+
+    // A video saved from the editor must appear without leaving the gallery.
+    LaunchedEffect(mediaRefreshToken) {
+        if (mediaRefreshToken > 0) vm.refreshTab(GalleryTab.VIDEOS, delayMs = 0)
     }
 
     // Sort order for folders. Recent is the default; Custom is the order the
@@ -829,6 +836,10 @@ fun GalleryScreen(
                     onEditPhoto = { uri ->
                         viewerItems = null
                         onEditPhoto(uri)
+                    },
+                    onEditVideo = { uri ->
+                        viewerItems = null
+                        onEditVideo(uri)
                     }
                 )
             }

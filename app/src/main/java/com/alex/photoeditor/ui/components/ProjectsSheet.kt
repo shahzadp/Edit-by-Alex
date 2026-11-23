@@ -1,6 +1,8 @@
 package com.alex.photoeditor.ui.components
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,7 +18,10 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -28,6 +33,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -39,6 +45,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,7 +59,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.alex.photoeditor.core.ProjectStore
 import com.alex.photoeditor.core.ProjectSummary
+import com.alex.photoeditor.core.VideoDraft
 import com.alex.photoeditor.ui.EditorViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -73,6 +83,7 @@ fun ProjectsSheet(vm: EditorViewModel) {
     // Deleting a project is irreversible, so the trash icon arms a dialog
     // rather than acting on the tap directly.
     var pendingDelete by remember { mutableStateOf<ProjectSummary?>(null) }
+    var pendingVideoDelete by remember { mutableStateOf<VideoDraft?>(null) }
 
     Box(
         modifier = Modifier
@@ -99,6 +110,25 @@ fun ProjectsSheet(vm: EditorViewModel) {
         ) {
             // Delete confirmation. Drawn inside the sheet so the backdrop and
             // stacking order stay the same as every other modal in the app.
+            pendingVideoDelete?.let { draft ->
+                AlertDialog(
+                    onDismissRequest = { pendingVideoDelete = null },
+                    title = { Text("Delete video draft?") },
+                    text = { Text("\"${draft.name}\" and its cuts will be removed. Exported videos are not affected.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            vm.deleteVideoDraft(draft.id)
+                            pendingVideoDelete = null
+                        }) {
+                            Text("Delete", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { pendingVideoDelete = null }) { Text("Cancel") }
+                    }
+                )
+            }
+
             pendingDelete?.let { project ->
                 AlertDialog(
                     onDismissRequest = { pendingDelete = null },
@@ -164,7 +194,7 @@ fun ProjectsSheet(vm: EditorViewModel) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
 
-                projects.isEmpty() -> Box(
+                projects.isEmpty() && vm.videoDrafts.isEmpty() -> Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(32.dp),
@@ -199,18 +229,44 @@ fun ProjectsSheet(vm: EditorViewModel) {
                     }
                 }
 
-                else -> LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 108.dp),
-                    contentPadding = PaddingValues(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(projects, key = { it.id }) { project ->
-                        ProjectTile(
-                            project = project,
-                            onOpen = { vm.openProject(project.id) },
-                            onDelete = { pendingDelete = project }
+                else -> Column(modifier = Modifier.fillMaxSize()) {
+                    if (vm.videoDrafts.isNotEmpty()) {
+                        Text(
+                            "Video drafts",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(start = 16.dp, top = 2.dp)
                         )
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            vm.videoDrafts.forEach { draft ->
+                                VideoDraftTile(
+                                    draft = draft,
+                                    onOpen = { vm.openVideoDraft(draft.id) },
+                                    onDelete = { pendingVideoDelete = draft }
+                                )
+                            }
+                        }
+                    }
+
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 108.dp),
+                        contentPadding = PaddingValues(16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        items(projects, key = { it.id }) { project ->
+                            ProjectTile(
+                                project = project,
+                                onOpen = { vm.openProject(project.id) },
+                                onDelete = { pendingDelete = project }
+                            )
+                        }
                     }
                 }
             }
@@ -434,6 +490,91 @@ private fun ProjectTile(
                 Icon(
                     Icons.Filled.Delete,
                     contentDescription = "Delete ${project.displayName}",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+/** A video draft tile: a real frame from its first clip, plus a delete button. */
+@Composable
+private fun VideoDraftTile(
+    draft: VideoDraft,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val source = draft.videoClips.firstOrNull()?.sourcePath
+    val thumbnail by produceState<Bitmap?>(initialValue = null, source, draft.modifiedAt) {
+        value = source?.let { path ->
+            withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(path)
+                    retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    retriever.release()
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .width(116.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clickable(onClick = onOpen)
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center
+        ) {
+            val frame = thumbnail
+            if (frame != null) {
+                Image(
+                    bitmap = frame.asImageBitmap(),
+                    contentDescription = draft.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    Icons.Filled.Movie,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    draft.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "${draft.videoClips.size} cut${if (draft.videoClips.size == 1) "" else "s"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = "Delete ${draft.name}",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(16.dp)
                 )

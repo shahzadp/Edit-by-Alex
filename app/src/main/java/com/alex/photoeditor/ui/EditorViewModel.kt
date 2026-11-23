@@ -37,6 +37,12 @@ import com.alex.photoeditor.core.ProjectStore
 import com.alex.photoeditor.core.ProjectSummary
 import com.alex.photoeditor.core.StrokePoint
 import com.alex.photoeditor.core.TapSelectEngine
+import com.alex.photoeditor.core.TimelineClip
+import com.alex.photoeditor.core.TimelineClipKind
+import com.alex.photoeditor.core.VideoDraft
+import com.alex.photoeditor.core.VideoDraftStore
+import com.alex.photoeditor.core.VideoStore
+import com.alex.photoeditor.core.VideoTranscoder
 import com.alex.photoeditor.ui.components.CropSelection
 import com.alex.photoeditor.ui.components.toCropRect
 import com.alex.photoeditor.ui.components.toSelection
@@ -47,6 +53,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
 
 /** Which tool panel is showing. */
@@ -219,6 +226,420 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         showGallery = false
     }
 
+    // ------------------------------------------------------------ video editor
+
+    var showVideoEditor by mutableStateOf(false)
+        private set
+
+    var videoUri by mutableStateOf<Uri?>(null)
+        private set
+    var videoSourcePath by mutableStateOf<String?>(null)
+        private set
+
+    var videoClips by mutableStateOf<List<TimelineClip>>(emptyList())
+        private set
+    var audioClips by mutableStateOf<List<TimelineClip>>(emptyList())
+        private set
+    var videoDurationUs by mutableStateOf(0L)
+        private set
+    var videoPlayheadUs by mutableStateOf(0L)
+        private set
+    var canVideoUndo by mutableStateOf(false)
+        private set
+    var canVideoRedo by mutableStateOf(false)
+        private set
+    var isStitching by mutableStateOf(false)
+        private set
+    var videoDraftId by mutableStateOf<String?>(null)
+        private set
+
+    /**
+     * A single playable file representing the current timeline. Playing one
+     * continuous render instead of stepping between source files removes the
+     * gaps, speed-ups and silent handovers between clips.
+     */
+    data class VideoPreviewSegment(
+        val path: String,
+        /** Where this clip starts in [path], in microseconds. */
+        val startUs: Long,
+        val durationUs: Long
+    )
+
+    /**
+     * Segments point straight at the original source files with a seek
+     * offset, so no intermediate render is needed: edits are instant and
+     * every file is one the platform can already play.
+     */
+    var videoPreviewSegments by mutableStateOf<List<VideoPreviewSegment>>(emptyList())
+        private set
+    var isPreparingPreview by mutableStateOf(false)
+        private set
+    private var previewJob: Job? = null
+    private var previewGeneration = 0
+
+    private data class VideoSnapshot(
+        val video: List<TimelineClip>,
+        val audio: List<TimelineClip>,
+        val durationUs: Long,
+        val sourcePath: String?
+    )
+
+    private val videoUndo = ArrayDeque<VideoSnapshot>()
+    private val videoRedo = ArrayDeque<VideoSnapshot>()
+    private var videoAutosaveJob: Job? = null
+
+    fun openVideo(uri: Uri) {
+        viewModelScope.launch {
+            // Import and measure BEFORE navigating. Opening the editor first
+            // left it with a half-initialised player, which is why the frame
+            // looked squeezed unless you waited a few seconds in the gallery.
+            statusMessage = "Preparing video…"
+            val file = runCatching { VideoStore.import(getApplication(), uri) }
+                .getOrElse {
+                    statusMessage = "Could not open that video"
+                    return@launch
+                }
+            videoSourcePath = file.absolutePath
+            videoUri = Uri.fromFile(file)
+            videoDraftId = null
+            initVideoTimeline(VideoStore.durationUs(file))
+            statusMessage = null
+            showGallery = false
+            showVideoEditor = true
+        }
+    }
+
+    /** Returns to the gallery's Videos tab, keeping the draft for later. */
+    fun closeVideoEditor() {
+        flushVideoDraft()
+        previewJob?.cancel()
+        previewGeneration++
+        showVideoEditor = false
+        videoUri = null
+        videoSourcePath = null
+        videoClips = emptyList()
+        audioClips = emptyList()
+        videoDurationUs = 0L
+        videoPlayheadUs = 0L
+        videoPreviewSegments = emptyList()
+        isPreparingPreview = false
+        videoDraftId = null
+        videoUndo.clear()
+        videoRedo.clear()
+        updateVideoHistoryFlags()
+        galleryStartTab = GalleryTab.VIDEOS
+        showGallery = true
+    }
+
+    fun initVideoTimeline(durationUs: Long) {
+        if (durationUs <= 0L) return
+        val path = videoSourcePath ?: return
+        videoDurationUs = durationUs
+        videoClips = listOf(TimelineClip(sourcePath = path, startUs = 0L, endUs = durationUs))
+        videoPlayheadUs = 0L
+        videoUndo.clear()
+        videoRedo.clear()
+        updateVideoHistoryFlags()
+        rebuildPreview()
+    }
+
+    /**
+     * Publishes the new segment layout instantly. Segments reference the
+     * original files with a seek offset, so nothing has to be encoded before
+     * playback can follow an edit.
+     */
+    private fun rebuildPreview(delayMs: Long = 0L) {
+        val clips = videoClips
+        if (clips.isEmpty()) return
+        videoPreviewSegments = clips.map {
+            VideoPreviewSegment(it.sourcePath, it.startUs, it.durationUs)
+        }
+        isPreparingPreview = false
+    }
+
+    /** Total length of the timeline (clips laid end to end). */
+    val totalVideoDurationUs: Long get() = videoClips.sumOf { it.durationUs }
+
+    fun setVideoPlayhead(us: Long) {
+        videoPlayheadUs = us.coerceIn(0L, totalVideoDurationUs)
+    }
+
+    /**
+     * Converts a position on the timeline to a clip index and a position in
+     * that clip's source file. This is what makes reordering meaningful: the
+     * playhead is timeline time, so the same position maps to a different
+     * source frame after clips are moved.
+     */
+    fun timelineToSource(timelineUs: Long): Pair<Int, Long> {
+        var cursor = 0L
+        videoClips.forEachIndexed { index, clip ->
+            if (timelineUs < cursor + clip.durationUs || index == videoClips.lastIndex) {
+                val local = (timelineUs - cursor).coerceIn(0L, clip.durationUs)
+                return index to (clip.startUs + local).coerceIn(clip.startUs, clip.endUs)
+            }
+            cursor += clip.durationUs
+        }
+        return 0 to 0L
+    }
+
+    /** Timeline position where a clip begins. */
+    fun timelineOffsetOf(index: Int): Long =
+        videoClips.take(index.coerceIn(0, videoClips.size)).sumOf { it.durationUs }
+
+    private fun snapshot() =
+        VideoSnapshot(videoClips, audioClips, videoDurationUs, videoSourcePath)
+
+    private fun pushVideoHistory() {
+        videoUndo.addLast(snapshot())
+        while (videoUndo.size > 50) videoUndo.removeFirst()
+        videoRedo.clear()
+        updateVideoHistoryFlags()
+        scheduleVideoAutosave()
+    }
+
+    private fun restoreVideoSnapshot(s: VideoSnapshot) {
+        videoClips = s.video
+        audioClips = s.audio
+        videoSourcePath = s.sourcePath
+        videoUri = s.sourcePath?.let { Uri.fromFile(File(it)) }
+        videoDurationUs = videoClips.sumOf { it.durationUs }
+        videoPlayheadUs = videoPlayheadUs.coerceIn(0L, videoDurationUs)
+        scheduleVideoAutosave()
+        rebuildPreview()
+    }
+
+    private fun updateVideoHistoryFlags() {
+        canVideoUndo = videoUndo.isNotEmpty()
+        canVideoRedo = videoRedo.isNotEmpty()
+    }
+
+    /** Splits the clip under the playhead (microsecond source time). */
+    fun cutVideoAtPlayhead() {
+        val (index, at) = timelineToSource(videoPlayheadUs)
+        val clip = videoClips.getOrNull(index) ?: return
+        if (at - clip.startUs < MIN_CLIP_US || clip.endUs - at < MIN_CLIP_US) return
+        pushVideoHistory()
+        videoClips = videoClips.toMutableList().also {
+            it[index] = clip.copy(endUs = at)
+            it.add(index + 1, clip.copy(startUs = at))
+        }
+        rebuildPreview(120L)
+    }
+
+    fun moveVideoClip(from: Int, to: Int) {
+        if (from == to || from !in videoClips.indices || to !in videoClips.indices) return
+        pushVideoHistory()
+        val list = videoClips.toMutableList()
+        list.add(to, list.removeAt(from))
+        videoClips = list
+        rebuildPreview(120L)
+    }
+
+    /** Imports another video and appends it to the timeline. */
+    fun addVideoClip(uri: Uri) {
+        viewModelScope.launch {
+            val file = VideoStore.import(getApplication(), uri)
+            val length = VideoStore.durationUs(file)
+            if (length <= 0L) {
+                statusMessage = "That video could not be read"
+                return@launch
+            }
+            pushVideoHistory()
+            videoClips = videoClips + TimelineClip(
+                sourcePath = file.absolutePath, startUs = 0L, endUs = length
+            )
+            videoDurationUs = videoClips.sumOf { it.durationUs }
+            rebuildPreview()
+        }
+    }
+
+    /** Imports an audio file to play alongside the timeline. */
+    fun addAudioClip(uri: Uri) {
+        viewModelScope.launch {
+            val file = VideoStore.import(getApplication(), uri)
+            val length = VideoStore.durationUs(file)
+            if (length <= 0L) {
+                // Audio files have no video metadata duration; use the player.
+                pushVideoHistory()
+                audioClips = audioClips + TimelineClip(
+                    sourcePath = file.absolutePath,
+                    kind = TimelineClipKind.AUDIO,
+                    startUs = 0L,
+                    endUs = videoDurationUs
+                )
+            } else {
+                pushVideoHistory()
+                audioClips = audioClips + TimelineClip(
+                    sourcePath = file.absolutePath,
+                    kind = TimelineClipKind.AUDIO,
+                    startUs = 0L,
+                    endUs = length
+                )
+            }
+        }
+    }
+
+    fun undoVideoEdit() {
+        val previous = videoUndo.removeLastOrNull() ?: return
+        videoRedo.addLast(snapshot())
+        restoreVideoSnapshot(previous)
+        updateVideoHistoryFlags()
+    }
+
+    fun redoVideoEdit() {
+        val next = videoRedo.removeLastOrNull() ?: return
+        videoUndo.addLast(snapshot())
+        restoreVideoSnapshot(next)
+        updateVideoHistoryFlags()
+    }
+
+    fun stitchVideoClips() {
+        if (isStitching || videoClips.size < 2) return
+        // Stitch is just another undo step: keep the whole history so Undo
+        // walks back through the pre-stitch cuts and reorders too.
+        val before = snapshot()
+        val history = videoUndo.toList()
+        val future = videoRedo.toList()
+        viewModelScope.launch {
+            isStitching = true
+            val app = getApplication<Application>()
+            val out = File(app.cacheDir, "joined_${System.currentTimeMillis()}.mp4")
+            val result = VideoTranscoder.stitch(app, videoClips, out)
+            isStitching = false
+            result.onSuccess {
+                val file = it
+                videoSourcePath = file.absolutePath
+                videoUri = Uri.fromFile(file)
+                val duration = VideoStore.durationUs(file)
+                videoDurationUs = duration
+                videoClips = listOf(
+                    TimelineClip(sourcePath = file.absolutePath, startUs = 0L, endUs = duration)
+                )
+                audioClips = emptyList()
+                videoPlayheadUs = 0L
+                // Rebuild the stack: every earlier edit stays undoable, with
+                // the unstitched state as the newest entry.
+                videoUndo.clear()
+                videoUndo.addAll(history)
+                videoUndo.addLast(before)
+                videoRedo.clear()
+                videoRedo.addAll(future)
+                updateVideoHistoryFlags()
+                // The stitched file IS the new preview; cancel any rebuild.
+                previewJob?.cancel()
+                previewGeneration++
+                videoPreviewSegments = listOf(VideoPreviewSegment(file.absolutePath, 0L, duration))
+                isPreparingPreview = false
+                statusMessage = "Clips joined"
+            }.onFailure { error ->
+                statusMessage = "Could not join clips: ${error.message ?: "unsupported video"}"
+            }
+        }
+    }
+
+    var isSavingVideo by mutableStateOf(false)
+        private set
+
+    /** Incremented after a new media file is written so the gallery reloads. */
+    var mediaRefreshToken by mutableStateOf(0)
+        private set
+
+    /** Stitches if needed, then writes the video into the device gallery. */
+    fun saveVideoToGallery() {
+        if (isSavingVideo || videoClips.isEmpty()) return
+        viewModelScope.launch {
+            isSavingVideo = true
+            val app = getApplication<Application>()
+            android.util.Log.w("EBX-SAVE", "saveVideoToGallery start clips=${videoClips.size} source=$videoSourcePath")
+            var failure: Throwable? = null
+            // Always export through the transcoder: a single trimmed clip still
+            // has to be cut, and its source file may no longer exist even
+            // though the timeline (and preview) is valid.
+            val out = File(app.cacheDir, "saved_${System.currentTimeMillis()}.mp4")
+            val encoded = VideoTranscoder.stitch(app, videoClips, out)
+            android.util.Log.w(
+                "EBX-SAVE",
+                "transcode ok=${encoded.isSuccess} bytes=${out.length()} " +
+                    "err=${encoded.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message}" }}"
+            )
+            val file: File? = when {
+                encoded.isFailure -> {
+                    failure = encoded.exceptionOrNull()
+                    null
+                }
+                // Never report success for a file whose video track only
+                // decodes to black frames.
+                !VideoStore.hasVisibleFrame(out) -> {
+                    android.util.Log.e("EBX-SAVE", "export decoded to black frames")
+                    failure = IllegalStateException("the exported video came out black")
+                    out.delete()
+                    null
+                }
+                else -> out
+            }
+            if (file == null) {
+                val detail = failure?.let {
+                    it.message?.take(120) ?: it.javaClass.simpleName
+                } ?: "unknown error"
+                android.util.Log.w("EBX-SAVE", "FAILED to prepare: $detail", failure)
+                statusMessage = "Could not prepare the video: $detail"
+                isSavingVideo = false
+                return@launch
+            }
+            val name = "Edit_by_Alex_" +
+                java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+            val uri = exporter.saveVideoToGallery(file, name)
+            android.util.Log.w("EBX-SAVE", "gallery uri=$uri fileLen=${file.length()} name=$name")
+            if (uri != null) mediaRefreshToken++
+            statusMessage = if (uri != null) "Video saved to gallery" else "Could not save the video"
+            isSavingVideo = false
+        }
+    }
+
+    // ---------------------------------------------------------- video drafts
+
+    private fun currentVideoDraft(): VideoDraft {
+        val name = videoSourcePath?.let { File(it).nameWithoutExtension } ?: "Video"
+        return VideoDraft(
+            id = videoDraftId ?: java.util.UUID.randomUUID().toString(),
+            name = name,
+            videoClips = videoClips,
+            audioClips = audioClips
+        )
+    }
+
+    private fun scheduleVideoAutosave() {
+        if (videoClips.isEmpty()) return
+        videoAutosaveJob?.cancel()
+        videoAutosaveJob = viewModelScope.launch {
+            delay(VIDEO_AUTOSAVE_DELAY_MS)
+            val draft = currentVideoDraft()
+            VideoDraftStore.save(getApplication(), draft)
+            videoDraftId = draft.id
+        }
+    }
+
+    fun flushVideoDraft() {
+        videoAutosaveJob?.cancel()
+        if (videoClips.isEmpty()) return
+        viewModelScope.launch {
+            val draft = currentVideoDraft()
+            VideoDraftStore.save(getApplication(), draft)
+            videoDraftId = draft.id
+        }
+    }
+
+    fun saveVideoDraftNow() {
+        flushVideoDraft()
+        statusMessage = "Draft saved"
+    }
+
+    private companion object {
+        const val MIN_CLIP_US = 150_000L
+        const val VIDEO_AUTOSAVE_DELAY_MS = 800L
+    }
+
     fun openNewProjectChooser() {
         showNewProject = true
     }
@@ -287,10 +708,59 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         autosaveJob = null
     }
 
+    var videoDrafts by mutableStateOf<List<VideoDraft>>(emptyList())
+        private set
+
     private suspend fun refreshProjects() {
         isLoadingProjects = true
         projects = ProjectStore.list(getApplication())
+        videoDrafts = VideoDraftStore.list(getApplication())
         isLoadingProjects = false
+    }
+
+    /** Reopens a video draft with all its cuts intact. */
+    fun openVideoDraft(id: String) {
+        viewModelScope.launch {
+            val draft = videoDrafts.firstOrNull { it.id == id }
+                ?: VideoDraftStore.list(getApplication()).firstOrNull { it.id == id }
+                ?: return@launch
+            val path = draft.videoClips.firstOrNull()?.sourcePath
+            if (path == null || !File(path).exists()) {
+                statusMessage = "That draft's source file is missing"
+                return@launch
+            }
+            videoSourcePath = path
+            videoUri = Uri.fromFile(File(path))
+            videoClips = draft.videoClips
+            audioClips = draft.audioClips
+            videoDurationUs = draft.videoClips.sumOf { it.durationUs }
+            videoPlayheadUs = 0L
+            videoUndo.clear()
+            videoRedo.clear()
+            updateVideoHistoryFlags()
+            videoDraftId = draft.id
+            rebuildPreview()
+            showProjects = false
+            showGallery = false
+            showVideoEditor = true
+        }
+    }
+
+    /** Deletes a video draft. Files belonging to the open draft are kept. */
+    fun deleteVideoDraft(id: String) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val draft = VideoDraftStore.list(app).firstOrNull { it.id == id }
+            // Never pull the files out from under a session still using them.
+            if (videoDraftId != id && draft != null) {
+                (draft.videoClips.map { it.sourcePath } + draft.audioClips.map { it.sourcePath })
+                    .distinct()
+                    .forEach { runCatching { File(it).delete() } }
+            }
+            VideoDraftStore.delete(app, id)
+            videoDrafts = VideoDraftStore.list(app)
+            statusMessage = "Video draft deleted"
+        }
     }
 
     fun openProjects() {

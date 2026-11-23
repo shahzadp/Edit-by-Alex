@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
@@ -94,7 +95,9 @@ import com.alex.photoeditor.ui.components.TransformPanel
 fun EditorScreen(
     vm: EditorViewModel,
     onPickImage: () -> Unit,
-    onPickLayer: () -> Unit = {}
+    onPickLayer: () -> Unit = {},
+    onPickVideo: () -> Unit = {},
+    onPickAudio: () -> Unit = {}
 ) {
     val state by vm.preview.collectAsStateWithLifecycle()
 
@@ -131,22 +134,34 @@ fun EditorScreen(
                     end = safeArea.end
                 )
         ) {
-                if (vm.showGallery) {
-                    // `vm.resumeViewerUri` survives the gallery's exit and
-                    // re-entry — it marks the image to re-open on Back.
-                    GalleryScreen(
-                        onEditPhoto = { uri -> vm.openImage(uri, returnToGallery = true) },
-                        resumeViewerUri = vm.resumeViewerUri,
-                        onViewerResumeConsumed = { vm.clearResumeViewerUri() },
-                        startTab = vm.galleryStartTab,
-                        onStartTabConsumed = { vm.consumeGalleryStartTab() }
+                when {
+                    vm.showVideoEditor -> VideoEditorScreen(
+                        vm = vm,
+                        onPickVideo = onPickVideo,
+                        onPickAudio = onPickAudio
                     )
-                } else {
+
+                    vm.showGallery -> {
+                        // `vm.resumeViewerUri` survives the gallery's exit and
+                        // re-entry — it marks the image to re-open on Back.
+                        GalleryScreen(
+                            onEditPhoto = { uri -> vm.openImage(uri, returnToGallery = true) },
+                            onEditVideo = { uri -> vm.openVideo(uri) },
+                            resumeViewerUri = vm.resumeViewerUri,
+                            onViewerResumeConsumed = { vm.clearResumeViewerUri() },
+                            startTab = vm.galleryStartTab,
+                            onStartTabConsumed = { vm.consumeGalleryStartTab() },
+                            mediaRefreshToken = vm.mediaRefreshToken
+                        )
+                    }
+
+                    else -> {
                 Box(modifier = Modifier.fillMaxSize()) {
                     when {
                         state.error != null -> ErrorState(state.error!!, onPickImage)
                         state.bitmap == null -> EmptyState(
                             onOpenGallery = { vm.openGalleryAt(GalleryTab.PHOTOS) },
+                            onOpenVideo = { vm.openGalleryAt(GalleryTab.VIDEOS) },
                             onOpenProjects = vm::openProjects
                         )
                         else -> EditorContent(
@@ -166,6 +181,7 @@ fun EditorScreen(
                             CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                         }
                     }
+                }
                 }
             }
 
@@ -569,6 +585,7 @@ private fun TopBar(
 @Composable
 private fun EmptyState(
     onOpenGallery: () -> Unit,
+    onOpenVideo: () -> Unit,
     onOpenProjects: () -> Unit
 ) {
     Column(
@@ -608,6 +625,12 @@ private fun EmptyState(
             text = "Open photo",
             icon = Icons.Filled.PhotoLibrary,
             onClick = onOpenGallery
+        )
+        Spacer(Modifier.height(10.dp))
+        ExpressiveTonalButton(
+            text = "Open video",
+            icon = Icons.Filled.Movie,
+            onClick = onOpenVideo
         )
         Spacer(Modifier.height(10.dp))
         ExpressiveTonalButton(

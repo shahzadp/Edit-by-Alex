@@ -69,6 +69,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Adds another source to the video editor's timeline. */
+    private val pickVideo = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) currentViewModel?.addVideoClip(uri)
+    }
+
+    private val pickAudio = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) currentViewModel?.addAudioClip(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -124,7 +137,9 @@ class MainActivity : ComponentActivity() {
                         EditorScreen(
                             vm = vm,
                             onPickImage = { pickImage.launch(arrayOf("image/*")) },
-                            onPickLayer = { pickLayer.launch(arrayOf("image/*")) }
+                            onPickLayer = { pickLayer.launch(arrayOf("image/*")) },
+                            onPickVideo = { pickVideo.launch(arrayOf("video/*")) },
+                            onPickAudio = { pickAudio.launch(arrayOf("audio/*")) }
                         )
                     }
                 }
@@ -163,6 +178,9 @@ class MainActivity : ComponentActivity() {
             vm.showProjects -> vm.closeProjects()
 
             vm.showNewProject -> vm.closeNewProject()
+
+            // The video editor is its own destination: Back returns to Videos.
+            vm.showVideoEditor -> vm.closeVideoEditor()
 
             // An image is open on the editor tab: step back to the editor home.
             vm.hasImage -> vm.closeImage()

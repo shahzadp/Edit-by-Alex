@@ -100,6 +100,70 @@ class Exporter(private val context: Context) {
         }
     }
 
+    /** Copies a finished video file into the device's Movies folder. */
+    suspend fun saveVideoToGallery(file: File, displayName: String): Uri? =
+        withContext(Dispatchers.IO) {
+            val name = if (displayName.endsWith(".mp4", true)) displayName else "$displayName.mp4"
+
+            // MediaStore is the only reliable way to make a file appear in the
+            // gallery on modern Android; a plain file + scanFile is ignored.
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, name)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES)
+                } else {
+                    @Suppress("DEPRECATION")
+                    put(
+                        MediaStore.Video.Media.DATA,
+                        File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                            name
+                        ).absolutePath
+                    )
+                }
+            }
+
+            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: run {
+                    android.util.Log.e("EBX-EXPORT", "insert returned null for $name")
+                    return@withContext null
+                }
+            android.util.Log.w("EBX-EXPORT", "inserted $uri for $name")
+
+            // Two write strategies; some providers reject openOutputStream.
+            var written = false
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    java.io.FileInputStream(file).use { it.copyTo(out, DEFAULT_BUFFER_SIZE) }
+                    written = true
+                }
+            }.onFailure { android.util.Log.e("EBX-EXPORT", "stream write failed: ${it.message}") }
+
+            if (!written) {
+                runCatching {
+                    context.contentResolver.openFileDescriptor(uri, "w")?.use { pfd ->
+                        FileOutputStream(pfd.fileDescriptor).use { out ->
+                            java.io.FileInputStream(file).use { it.copyTo(out, DEFAULT_BUFFER_SIZE) }
+                            written = true
+                        }
+                    }
+                }.onFailure { android.util.Log.e("EBX-EXPORT", "fd write failed: ${it.message}") }
+            }
+
+            if (!written) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                android.util.Log.e("EBX-EXPORT", "no write strategy worked")
+                return@withContext null
+            }
+
+            // MediaStore updates its SIZE column asynchronously, so reading it
+            // immediately returns 0 even when the bytes are written. Do not
+            // treat that as failure or delete a perfectly good row.
+            android.util.Log.w("EBX-EXPORT", "wrote uri=$uri sourceLen=${file.length()}")
+            uri
+        }
+
     /** Writes a full-quality copy into app-private storage (for "backup"). */
     suspend fun saveToAppStorage(bitmap: Bitmap, settings: ExportSettings): File? =
         withContext(Dispatchers.IO) {
