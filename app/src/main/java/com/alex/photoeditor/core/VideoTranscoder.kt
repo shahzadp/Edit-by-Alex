@@ -180,7 +180,8 @@ object VideoTranscoder {
             drainEncoder(encoder, sink, info, endOfStream = true)
             // Write anything still queued once the muxer is definitely running.
             flushAudio(Long.MAX_VALUE)
-            lastAudioReport += " written=${sink.audioWritten} dropped=${sink.audioDropped}"
+            lastAudioReport += " written=${sink.audioWritten} pre=${sink.audioDropPreStart}" +
+                " noTrack=${sink.audioDropNoTrack} pts=${sink.audioDropPts}"
             android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
 
             if (!sink.started) throw IllegalStateException("No video frames were encoded")
@@ -391,7 +392,11 @@ object VideoTranscoder {
         private var droppedFrames = 0
         var audioWritten = 0
             private set
-        var audioDropped = 0
+        var audioDropPreStart = 0
+            private set
+        var audioDropNoTrack = 0
+            private set
+        var audioDropPts = 0
             private set
 
         var started = false
@@ -423,13 +428,20 @@ object VideoTranscoder {
         }
 
         fun writeAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-            if (!started || audioTrack < 0) {
-                audioDropped++
+            if (!started) {
+                audioDropPreStart++
                 return
             }
-            if (info.presentationTimeUs <= lastAudioPts) {
-                audioDropped++
+            if (audioTrack < 0) {
+                audioDropNoTrack++
                 return
+            }
+            // Never discard an audio packet. MediaMuxer rejects repeated or
+            // backwards timestamps, so nudge instead of dropping — a packet
+            // late by a few microseconds is always better than a silent gap.
+            if (info.presentationTimeUs <= lastAudioPts) {
+                audioDropPts++
+                info.presentationTimeUs = lastAudioPts + 1
             }
             lastAudioPts = info.presentationTimeUs
             muxer!!.writeSampleData(audioTrack, buffer, info)
@@ -898,6 +910,10 @@ object VideoTranscoder {
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
             report.append("total=").append(samples.size)
+            if (samples.isNotEmpty()) {
+                report.append(" pts=").append(samples.first().presentationTimeUs)
+                    .append("..").append(samples.last().presentationTimeUs)
+            }
             lastAudioReport = report.toString()
             android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
             if (samples.isEmpty()) Mixdown(null, emptyList())
