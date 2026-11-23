@@ -851,7 +851,10 @@ object VideoTranscoder {
     private class AudioSample(val bytes: ByteArray, val presentationTimeUs: Long) {
         fun asBuffer(): ByteBuffer = ByteBuffer.wrap(bytes)
         fun asInfo(): MediaCodec.BufferInfo = MediaCodec.BufferInfo().apply {
-            set(0, bytes.size, presentationTimeUs, 0)
+            // `presentationTimeUs` alone resolves to the BufferInfo receiver's
+            // own (zero) field inside apply {}. Every packet used to be written
+            // at timestamp 0, producing a track a few microseconds long.
+            set(0, bytes.size, this@AudioSample.presentationTimeUs, 0)
         }
     }
 
