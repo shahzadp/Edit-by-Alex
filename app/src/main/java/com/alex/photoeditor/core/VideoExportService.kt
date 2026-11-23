@@ -54,8 +54,40 @@ class VideoExportService : Service() {
         val state: StateFlow<State> = _state.asStateFlow()
         private var nextToken = 0L
 
+        /**
+         * Posts the notification from the click handler itself. Waiting for the
+         * service to be created meant a visible gap of several seconds, and on
+         * aggressive firmwares the service could be frozen in that gap.
+         */
+        fun showPendingNotification(context: Context) {
+            createChannel(context)
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Saving video")
+                .setContentText("Preparing…")
+                .setProgress(0, 0, true)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .build()
+            context.getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, notification)
+        }
+
+        private fun createChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val manager = context.getSystemService(NotificationManager::class.java)
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Video export",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply { description = "Progress and result of background video saves" }
+                manager.createNotificationChannel(channel)
+            }
+        }
+
         fun start(context: Context, clips: List<TimelineClip>): Boolean {
             if (clips.isEmpty()) return false
+            showPendingNotification(context)
             val intent = Intent(context, VideoExportService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CLIPS, Json.encodeToString(clips))
@@ -79,6 +111,29 @@ class VideoExportService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        createChannel(applicationContext)
+        // Promote to foreground before parsing anything: on strict firmwares a
+        // service that is not foreground immediately gets frozen in the background.
+        val notification = notificationBuilder()
+            .setContentTitle("Saving video")
+            .setContentText("Preparing…")
+            .setProgress(0, 0, true)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        foregroundStarted = true
+        acquireWakeLock()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START) {
             val clips = runCatching {
@@ -95,20 +150,6 @@ class VideoExportService : Service() {
     }
 
     private fun launch(clips: List<TimelineClip>) {
-        createChannel()
-        // Without a partial wake lock the CPU can suspend as soon as the screen
-        // goes off, and the encoder appears frozen until the app is reopened.
-        wakeLock = runCatching {
-            getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EditByAlex:VideoExport")
-                .apply {
-                    setReferenceCounted(false)
-                    acquire(6 * 60 * 60 * 1000L) // safety timeout, released below
-                }
-        }.getOrElse {
-            android.util.Log.w("EBX-EXPORT", "no wake lock: ${it.message}")
-            null
-        }
         _state.value = State(running = true, progress = 0f)
         showProgress(0f)
         scope.launch {
@@ -140,17 +181,19 @@ class VideoExportService : Service() {
         }
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Video export",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Progress and result of background video saves"
-            }
-            manager.createNotificationChannel(channel)
+    private fun acquireWakeLock() {
+        // Without a partial wake lock the CPU can suspend as soon as the screen
+        // goes off and the encoder appears frozen until the app is reopened.
+        wakeLock = runCatching {
+            getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EditByAlex:VideoExport")
+                .apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L)
+                }
+        }.getOrElse {
+            android.util.Log.w("EBX-EXPORT", "no wake lock: ${it.message}")
+            null
         }
     }
 
