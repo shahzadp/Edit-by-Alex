@@ -56,12 +56,19 @@ object VideoTranscoder {
                 )
             }
         } catch (t: Throwable) {
+            val where = t.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" }
             android.util.Log.e(
                 "EBX-TRANSCODE",
-                "stitch failed: ${t.javaClass.simpleName}: ${t.message}", t
+                "stitch failed: ${t.javaClass.simpleName}: ${t.message} at $where", t
             )
             output.delete()
-            Result.failure(t)
+            Result.failure(
+                IllegalStateException(
+                    t.javaClass.simpleName + (t.message?.let { ": $it" } ?: "") +
+                        (where?.let { " ($it)" } ?: ""),
+                    t
+                )
+            )
         }
     }
 
@@ -447,6 +454,7 @@ object VideoTranscoder {
         private var uTmp = ByteArray(0)
         private var vTmp = ByteArray(0)
         private var scratch = ByteArray(0)
+        private var loggedGeometry = false
 
         val frameBytes: Int get() = yOut.size + cw * ch * 2
 
@@ -454,17 +462,35 @@ object VideoTranscoder {
             val iw = image.width
             val ih = image.height
             if (iw <= 0 || ih <= 0) return
-            if (image.planes.size < 3) return
+            val planes = image.planes
+            if (planes.isEmpty()) return
             val scw = iw / 2
             val sch = ih / 2
             if (yTmp.size < iw * ih) yTmp = ByteArray(iw * ih)
             if (uTmp.size < scw * sch) uTmp = ByteArray(scw * sch)
             if (vTmp.size < scw * sch) vTmp = ByteArray(scw * sch)
 
-            val planes = image.planes
-            copyPlane(planes[0], iw, ih, yTmp)
-            copyPlane(planes[1], scw, sch, uTmp)
-            copyPlane(planes[2], scw, sch, vTmp)
+            if (!loggedGeometry) {
+                loggedGeometry = true
+                val geometry = planes.joinToString(" | ") { p ->
+                    "stride=${p.rowStride} pixel=${p.pixelStride} cap=${p.buffer.limit()}"
+                }
+                android.util.Log.w(
+                    "EBX-TRANSCODE",
+                    "image ${iw}x$ih planes=${planes.size} rotation=$rotation :: $geometry"
+                )
+            }
+
+            copyPlane(planes[0], iw, ih, yTmp, null)
+            if (planes.size >= 3) {
+                copyPlane(planes[1], scw, sch, uTmp, null)
+                copyPlane(planes[2], scw, sch, vTmp, null)
+            } else {
+                // Some decoders hand back a two-plane image: luma plus one
+                // interleaved chroma plane. Split it instead of giving up and
+                // reusing the previous frame.
+                copyPlane(planes[1], scw, sch, uTmp, vTmp)
+            }
 
             if (rotation == 0 && iw == encW && ih == encH) {
                 System.arraycopy(yTmp, 0, yOut, 0, encW * encH)
@@ -558,32 +584,66 @@ object VideoTranscoder {
             return yOut.size + cw * ch * 2
         }
 
-        private fun copyPlane(plane: Image.Plane, w: Int, h: Int, dest: ByteArray) {
+        /**
+         * Copies one plane, row by row, never reading past what the buffer
+         * really holds. Decoders do not agree on plane geometry (a chroma
+         * stride can be reported in samples instead of bytes, or the image can
+         * be cropped), and a wrong assumption used to abort the whole export
+         * with a BufferUnderflowException. A bad stride now costs picture
+         * quality in the worst case, not the export.
+         */
+        private fun copyPlane(
+            plane: Image.Plane,
+            w: Int,
+            h: Int,
+            dest: ByteArray,
+            second: ByteArray?
+        ) {
             val buffer = plane.buffer
-            val base = buffer.position()
-            val rowStride = plane.rowStride
-            val pixelStride = plane.pixelStride
-            if (pixelStride == 1) {
-                for (row in 0 until h) {
-                    buffer.position(base + row * rowStride)
-                    buffer.get(dest, row * w, w)
-                }
-            } else {
-                // Interleaved chroma (NV12/NV21): pull a whole row in one call
-                // and deinterleave in a plain array instead of one JNI-backed
-                // ByteBuffer read per sample.
-                val rowBytes = w * pixelStride
-                if (scratch.size < rowBytes) scratch = ByteArray(rowBytes)
-                for (row in 0 until h) {
-                    buffer.position(base + row * rowStride)
-                    buffer.get(scratch, 0, rowBytes)
+            val limit = buffer.limit()
+            val start = buffer.position().coerceIn(0, limit)
+            val available = limit - start
+            val pixelStride = plane.pixelStride.coerceAtLeast(1)
+            val rowBytes = w * pixelStride
+            if (available <= 0 || rowBytes <= 0) {
+                java.util.Arrays.fill(dest, 0, w * h, NEUTRAL_UV)
+                second?.let { java.util.Arrays.fill(it, 0, w * h, NEUTRAL_UV) }
+                return
+            }
+
+            // Trust the declared stride only when it is consistent with the
+            // bytes that are actually there; otherwise assume packed rows.
+            val declared = plane.rowStride
+            val stride = if (declared >= rowBytes && declared <= available) declared else rowBytes
+            val rows = min(h, available / stride)
+
+            if (scratch.size < rowBytes) scratch = ByteArray(rowBytes)
+            for (row in 0 until rows) {
+                val from = start + row * stride
+                val take = min(rowBytes, limit - from)
+                if (take <= 0) break
+                buffer.position(from)
+                buffer.get(scratch, 0, take)
+                if (take < rowBytes) java.util.Arrays.fill(scratch, take, rowBytes, 0)
+                if (pixelStride == 1) {
+                    System.arraycopy(scratch, 0, dest, row * w, w)
+                } else {
                     var d = row * w
                     var s = 0
                     for (col in 0 until w) {
-                        dest[d++] = scratch[s]
+                        dest[d] = scratch[s]
+                        // Interleaved chroma: even bytes are U, odd bytes V.
+                        second?.let { it[d] = scratch[min(s + 1, rowBytes - 1)] }
+                        d++
                         s += pixelStride
                     }
                 }
+            }
+
+            val filled = rows * w
+            if (filled < w * h) {
+                java.util.Arrays.fill(dest, filled, w * h, NEUTRAL_UV)
+                second?.let { java.util.Arrays.fill(it, filled, w * h, NEUTRAL_UV) }
             }
         }
     }

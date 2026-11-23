@@ -589,7 +589,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             val name = "Edit_by_Alex_" +
                 java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                     .format(java.util.Date())
-            val uri = exporter.saveVideoToGallery(file, name)
+            val uri = runCatching { exporter.saveVideoToGallery(file, name) }
+                .onFailure {
+                    android.util.Log.e("EBX-SAVE", "gallery write failed", it)
+                }
+                .getOrNull()
             android.util.Log.w("EBX-SAVE", "gallery uri=$uri fileLen=${file.length()} name=$name")
             if (uri != null) mediaRefreshToken++
             statusMessage = if (uri != null) "Video saved to gallery" else "Could not save the video"
