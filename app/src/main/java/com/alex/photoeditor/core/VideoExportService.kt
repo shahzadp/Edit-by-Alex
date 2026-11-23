@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.alex.photoeditor.MainActivity
@@ -69,7 +70,12 @@ class VideoExportService : Service() {
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // IO rather than Main: onStartCommand runs on the main thread, and an IO
+    // dispatcher guarantees the export starts even if that thread is busy
+    // tearing down the UI while the user is leaving the app.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var foregroundStarted = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -90,6 +96,19 @@ class VideoExportService : Service() {
 
     private fun launch(clips: List<TimelineClip>) {
         createChannel()
+        // Without a partial wake lock the CPU can suspend as soon as the screen
+        // goes off, and the encoder appears frozen until the app is reopened.
+        wakeLock = runCatching {
+            getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EditByAlex:VideoExport")
+                .apply {
+                    setReferenceCounted(false)
+                    acquire(6 * 60 * 60 * 1000L) // safety timeout, released below
+                }
+        }.getOrElse {
+            android.util.Log.w("EBX-EXPORT", "no wake lock: ${it.message}")
+            null
+        }
         _state.value = State(running = true, progress = 0f)
         showProgress(0f)
         scope.launch {
@@ -97,6 +116,7 @@ class VideoExportService : Service() {
                 _state.value = _state.value.copy(progress = progress)
                 showProgress(progress)
             }
+            releaseWakeLock()
             nextToken++
             val success = result.isSuccess
             val detail = result.exceptionOrNull()?.message?.take(100) ?: "unknown error"
@@ -157,15 +177,28 @@ class VideoExportService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // Android 14+ requires the type declared in the manifest.
-            startForeground(
-                NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            )
+        if (!foregroundStarted) {
+            foregroundStarted = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // Android 14+ requires the type declared in the manifest.
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            // Repeating startForeground on every frame is throttled by some
+            // firmwares; a normal notify still updates the same live row.
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wakeLock = null
     }
 
     private fun showResult(message: String, success: Boolean) {
@@ -186,6 +219,7 @@ class VideoExportService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         scope.cancel()
         super.onDestroy()
     }

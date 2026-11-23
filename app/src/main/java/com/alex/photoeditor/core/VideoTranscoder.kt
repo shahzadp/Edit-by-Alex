@@ -49,6 +49,7 @@ object VideoTranscoder {
         onProgress: (Float) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
+        onProgress(0.01f)
         try {
             Result.success(transcode(context, clips, output, onProgress)).also {
                 android.util.Log.w(
@@ -111,26 +112,22 @@ object VideoTranscoder {
         // muxer exists. An audio problem can then never abort the video, and the
         // audio track is only registered when it really has samples.
         val audio = if (active.any { AudioMixdown.hasAudioTrack(context, it.sourcePath) }) {
-            buildAudio(context, active)
+            buildAudio(context, active, onProgress)
         } else {
+            onProgress(0.15f)
             Mixdown(null, emptyList())
         }
-        onProgress(0.05f)
 
-        // Frame-level progress. The notification and the in-app panel both
-        // read these values; only whole percents are published to avoid a
-        // flow of updates for every decoded frame.
-        val totalFrames = active.sumOf {
-            (it.durationUs / 1_000_000.0 * FRAME_RATE).toLong()
-        }.coerceAtLeast(1L)
-        var framesDone = 0L
+        // Progress follows timeline time rather than an assumed frame rate, so
+        // a 24/60 fps source cannot leave the counter stuck part-way. Only
+        // whole percents are published to avoid a flood of notification updates.
+        val totalTimelineUs = active.sumOf { it.durationUs }.coerceAtLeast(1L)
         var lastPercent = -1
-        fun frameDone() {
-            framesDone++
-            val percent = (framesDone * 100 / totalFrames).toInt().coerceAtMost(100)
+        fun frameDone(timelineUs: Long) {
+            val percent = (timelineUs * 100 / totalTimelineUs).toInt().coerceIn(0, 100)
             if (percent != lastPercent) {
                 lastPercent = percent
-                onProgress(0.05f + percent / 100f * 0.92f)
+                onProgress(0.15f + percent / 100f * 0.82f)
             }
         }
 
@@ -229,7 +226,7 @@ object VideoTranscoder {
         packer: FramePacker,
         info: MediaCodec.BufferInfo,
         rotation: Int,
-        onFrame: () -> Unit
+        onFrame: (Long) -> Unit
     ): Int {
         val extractor = MediaExtractor()
         val descriptor = context.contentResolver.openFileDescriptor(
@@ -301,10 +298,9 @@ object VideoTranscoder {
                             packer.pack(image, rotation)
                             image.close()
                             frames++
-                            onFrame()
-                            feedEncoder(
-                                encoder, packer, offsetUs + (sourcePts - clip.startUs), sink, info
-                            )
+                            val timelineUs = offsetUs + (sourcePts - clip.startUs)
+                            onFrame(timelineUs)
+                            feedEncoder(encoder, packer, timelineUs, sink, info)
                         }
                     }
                     decoder.releaseOutputBuffer(outIndex, false)
@@ -867,7 +863,11 @@ object VideoTranscoder {
      * AAC-LC track. Two source files sharing a codec configuration is the
      * exception, not the rule, so compressed frames cannot simply be copied.
      */
-    private fun buildAudio(context: Context, clips: List<TimelineClip>): Mixdown {
+    private fun buildAudio(
+        context: Context,
+        clips: List<TimelineClip>,
+        onProgress: (Float) -> Unit
+    ): Mixdown {
         val encoder = runCatching { AacEncoder() }.getOrElse {
             android.util.Log.w("EBX-TRANSCODE", "no audio encoder: ${it.message}")
             return Mixdown(null, emptyList())
@@ -876,6 +876,25 @@ object VideoTranscoder {
             val samples = ArrayList<AudioSample>(4096)
             var offsetUs = 0L
             var encodedPackets = 0L
+
+            // Audio is mixed before a single video frame is touched. Without
+            // reporting here the notification sat at 0% for minutes on long
+            // clips, which looked exactly like a frozen export.
+            val totalAudioFrames = clips.sumOf {
+                (it.durationUs / 1_000_000.0 * AudioMixdown.SAMPLE_RATE).toLong()
+            }.coerceAtLeast(1L)
+            var audioFramesDone = 0L
+            var lastAudioReport = 0L
+            fun reportAudio(frames: Int) {
+                audioFramesDone += frames
+                val now = System.currentTimeMillis()
+                if (now - lastAudioReport < 300) return
+                lastAudioReport = now
+                val percent = (audioFramesDone * 100 / totalAudioFrames)
+                    .toInt().coerceAtMost(100)
+                onProgress(0.01f + percent / 100f * 0.14f)
+            }
+
             fun collect(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
                 if (info.size <= 0) return
                 val bytes = ByteArray(buffer.remaining())
@@ -895,6 +914,7 @@ object VideoTranscoder {
                 var chunks = 0
                 val stats = AudioMixdown.decodeTo(context, clip) { pcm, withinUs ->
                     chunks++
+                    reportAudio(pcm.size / AudioMixdown.CHANNELS)
                     encoder.encode(pcm, offsetUs + withinUs) { buffer, info ->
                         collect(buffer, info)
                     }
@@ -908,6 +928,7 @@ object VideoTranscoder {
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
+            onProgress(0.15f)
             if (samples.isEmpty()) Mixdown(null, emptyList())
             else Mixdown(encoder.trackFormat, samples)
         } catch (t: Throwable) {
