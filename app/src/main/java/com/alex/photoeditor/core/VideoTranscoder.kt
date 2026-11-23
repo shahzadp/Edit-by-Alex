@@ -180,6 +180,8 @@ object VideoTranscoder {
             drainEncoder(encoder, sink, info, endOfStream = true)
             // Write anything still queued once the muxer is definitely running.
             flushAudio(Long.MAX_VALUE)
+            lastAudioReport += " written=${sink.audioWritten} dropped=${sink.audioDropped}"
+            android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
 
             if (!sink.started) throw IllegalStateException("No video frames were encoded")
             sink.report()
@@ -387,6 +389,10 @@ object VideoTranscoder {
         private var lastVideoPts = Long.MIN_VALUE
         private var lastAudioPts = Long.MIN_VALUE
         private var droppedFrames = 0
+        var audioWritten = 0
+            private set
+        var audioDropped = 0
+            private set
 
         var started = false
             private set
@@ -417,10 +423,17 @@ object VideoTranscoder {
         }
 
         fun writeAudio(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
-            if (!started || audioTrack < 0) return
-            if (info.presentationTimeUs <= lastAudioPts) return
+            if (!started || audioTrack < 0) {
+                audioDropped++
+                return
+            }
+            if (info.presentationTimeUs <= lastAudioPts) {
+                audioDropped++
+                return
+            }
             lastAudioPts = info.presentationTimeUs
             muxer!!.writeSampleData(audioTrack, buffer, info)
+            audioWritten++
         }
 
         fun report() {
@@ -846,11 +859,20 @@ object VideoTranscoder {
         return try {
             val samples = ArrayList<AudioSample>(4096)
             var offsetUs = 0L
+            var encodedPackets = 0L
             fun collect(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
                 if (info.size <= 0) return
                 val bytes = ByteArray(buffer.remaining())
                 buffer.get(bytes)
-                samples.add(AudioSample(bytes, info.presentationTimeUs))
+                // Some AAC encoders hand back the same presentationTimeUs for
+                // every packet. MediaMuxer rejects non-increasing timestamps,
+                // so only the first packet would survive and the track played
+                // silent. AAC-LC is exactly 1024 frames per packet, so build a
+                // strict monotonic timeline ourselves.
+                val pts = encodedPackets * 1024L * 1_000_000L /
+                    AudioMixdown.SAMPLE_RATE
+                encodedPackets++
+                samples.add(AudioSample(bytes, pts))
             }
             val report = StringBuilder("audio ")
             for ((index, clip) in clips.withIndex()) {
