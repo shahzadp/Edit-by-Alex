@@ -42,6 +42,10 @@ object VideoTranscoder {
     private const val BLACK_Y: Byte = 16
     private const val NEUTRAL_UV: Byte = 128.toByte()
 
+    /** Short readout of the last audio mix, surfaced in the save message. */
+    @Volatile
+    var lastAudioReport: String = ""
+
     suspend fun stitch(
         context: Context,
         clips: List<TimelineClip>,
@@ -108,6 +112,7 @@ object VideoTranscoder {
         val audio = if (active.any { AudioMixdown.hasAudioTrack(context, it.sourcePath) }) {
             buildAudio(context, active)
         } else {
+            lastAudioReport = "audio no-source-track"
             Mixdown(null, emptyList())
         }
 
@@ -835,6 +840,7 @@ object VideoTranscoder {
     private fun buildAudio(context: Context, clips: List<TimelineClip>): Mixdown {
         val encoder = runCatching { AacEncoder() }.getOrElse {
             android.util.Log.w("EBX-TRANSCODE", "no audio encoder: ${it.message}")
+            lastAudioReport = "audio no-encoder"
             return Mixdown(null, emptyList())
         }
         return try {
@@ -846,29 +852,37 @@ object VideoTranscoder {
                 buffer.get(bytes)
                 samples.add(AudioSample(bytes, info.presentationTimeUs))
             }
+            val report = StringBuilder("audio ")
             for ((index, clip) in clips.withIndex()) {
-                var chunks = 0
-                var pcmFrames = 0L
                 val first = samples.size
-                val ok = AudioMixdown.decodeTo(context, clip) { pcm, withinUs ->
+                var chunks = 0
+                val stats = AudioMixdown.decodeTo(context, clip) { pcm, withinUs ->
                     chunks++
-                    pcmFrames += pcm.size / AudioMixdown.CHANNELS
                     encoder.encode(pcm, offsetUs + withinUs) { buffer, info ->
                         collect(buffer, info)
                     }
                 }
+                val encoded = samples.size - first
+                report.append("c$index=").append(stats.frames).append('f')
+                    .append('/').append(stats.peak).append('p')
+                    .append('/').append(encoded).append('s').append(' ')
                 android.util.Log.w(
                     "EBX-TRANSCODE",
-                    "audio clip $index window=${clip.startUs}..${clip.endUs} ok=$ok " +
-                        "chunks=$chunks pcmFrames=$pcmFrames encoded=${samples.size - first}"
+                    "audio clip $index window=${clip.startUs}..${clip.endUs} " +
+                        "chunks=$chunks pcmFrames=${stats.frames} peak=${stats.peak} " +
+                        "encoded=$encoded"
                 )
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
+            report.append("total=").append(samples.size)
+            lastAudioReport = report.toString()
+            android.util.Log.w("EBX-TRANSCODE", lastAudioReport)
             if (samples.isEmpty()) Mixdown(null, emptyList())
             else Mixdown(encoder.trackFormat, samples)
         } catch (t: Throwable) {
             android.util.Log.w("EBX-TRANSCODE", "audio mixdown failed: ${t.message}")
+            lastAudioReport = "audio failed: ${t.javaClass.simpleName}"
             Mixdown(null, emptyList())
         } finally {
             encoder.release()

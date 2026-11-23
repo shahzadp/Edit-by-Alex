@@ -596,7 +596,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrNull()
             android.util.Log.w("EBX-SAVE", "gallery uri=$uri fileLen=${file.length()} name=$name")
             if (uri != null) mediaRefreshToken++
-            statusMessage = if (uri != null) "Video saved to gallery" else "Could not save the video"
+            statusMessage = if (uri != null) {
+                "Video saved to gallery · ${VideoTranscoder.lastAudioReport}"
+            } else "Could not save the video"
             isSavingVideo = false
         }
     }

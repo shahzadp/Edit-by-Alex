@@ -23,6 +23,8 @@ import kotlin.math.min
  */
 internal object AudioMixdown {
 
+    data class DecodeStats(val frames: Long, val peak: Int)
+
     const val SAMPLE_RATE = 48_000
     const val CHANNELS = 2
 
@@ -103,15 +105,16 @@ internal object AudioMixdown {
         context: Context,
         clip: TimelineClip,
         emit: (ShortArray, Long) -> Unit
-    ): Boolean {
+    ): DecodeStats {
         val extractor = MediaExtractor()
         var descriptor: ParcelFileDescriptor? = null
         var decoder: MediaCodec? = null
         var emittedFrames = 0L
+        var peak = 0
         try {
             descriptor = context.contentResolver.openFileDescriptor(
                 Uri.fromFile(File(clip.sourcePath)), "r"
-            ) ?: return false
+            ) ?: return DecodeStats(0, 0)
             extractor.setDataSource(descriptor.fileDescriptor)
 
             var trackIndex = -1
@@ -125,9 +128,9 @@ internal object AudioMixdown {
                     break
                 }
             }
-            val source = trackFormat ?: return false
-            if (trackIndex < 0) return false
-            val mime = source.getString(MediaFormat.KEY_MIME) ?: return false
+            val source = trackFormat ?: return DecodeStats(0, 0)
+            if (trackIndex < 0) return DecodeStats(0, 0)
+            val mime = source.getString(MediaFormat.KEY_MIME) ?: return DecodeStats(0, 0)
 
             extractor.selectTrack(trackIndex)
             decoder = MediaCodec.createDecoderByType(mime)
@@ -214,6 +217,12 @@ internal object AudioMixdown {
                                     buffer.get(chunk)
                                     val pcm = resampleChunk(chunk, rate, channels, floatPcm)
                                     if (pcm.isNotEmpty()) {
+                                        for (sampleValue in pcm) {
+                                            val magnitude = if (sampleValue < 0) {
+                                                -sampleValue.toInt()
+                                            } else sampleValue.toInt()
+                                            if (magnitude > peak) peak = magnitude
+                                        }
                                         emit(pcm, emittedFrames * 1_000_000L / SAMPLE_RATE)
                                         emittedFrames += pcm.size / CHANNELS
                                     }
@@ -236,9 +245,9 @@ internal object AudioMixdown {
                     }.getOrDefault(false)
                 }
             }
-            return emittedFrames > 0L
+            return DecodeStats(emittedFrames, peak)
         } catch (_: Throwable) {
-            return emittedFrames > 0L
+            return DecodeStats(emittedFrames, peak)
         } finally {
             decoder?.let { runCatching { it.stop() } }
             decoder?.let { runCatching { it.release() } }
@@ -301,13 +310,13 @@ internal class AacEncoder {
     private val info = MediaCodec.BufferInfo()
 
     /**
-     * Format for `MediaMuxer.addTrack`. Built from the parameters we configured
-     * the encoder with (AAC-LC, 48 kHz, stereo) rather than read back before
-     * the encoder has produced a frame — some codecs publish a format there
-     * with no AudioSpecificConfig, which makes the muxer write an undecodable
-     * track. `0x11 0x90` is the exact ASC for this configuration.
+     * Format for `MediaMuxer.addTrack`. Prefer the codec's own announcement —
+     * some encoders emit HE-AAC/SBR while still being asked for LC, and a
+     * hand-written LC AudioSpecificConfig would then describe the wrong data.
+     * Only fall back to the deterministic `0x11 0x90` config when the codec
+     * publishes nothing usable.
      */
-    val trackFormat: MediaFormat = AudioMixdown.trackFormat()
+    val trackFormat: MediaFormat
 
     init {
         val format = MediaFormat.createAudioFormat(
@@ -322,6 +331,22 @@ internal class AacEncoder {
         }
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
+
+        var published: MediaFormat? = null
+        var attempts = 0
+        while (published == null && attempts < 20) {
+            attempts++
+            when (val index = codec.dequeueOutputBuffer(info, 5_000L)) {
+                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    val candidate = codec.outputFormat
+                    if (runCatching { candidate.getByteBuffer("csd-0") }.getOrNull() != null) {
+                        published = candidate
+                    }
+                }
+                in 0..Int.MAX_VALUE -> codec.releaseOutputBuffer(index, false)
+            }
+        }
+        trackFormat = published ?: AudioMixdown.trackFormat()
     }
 
     fun encode(
