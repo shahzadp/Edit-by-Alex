@@ -122,6 +122,9 @@ object VideoTranscoder {
         // Keep the two tracks roughly in step in the container: flush the audio
         // that belongs before the playhead we just encoded.
         fun flushAudio(untilUs: Long) {
+            // Keep the cursor where it is until the muxer exists. Dropping
+            // samples here used to leave the beginning of the audio silent.
+            if (!sink.started) return
             while (audioCursor < audio.samples.size) {
                 val sample = audio.samples[audioCursor]
                 if (sample.presentationTimeUs > untilUs) break
@@ -157,8 +160,6 @@ object VideoTranscoder {
                 offsetUs += clip.durationUs
             }
 
-            flushAudio(Long.MAX_VALUE)
-
             // Flush: end of stream, then drain everything still inside the codec.
             var eosAttempts = 0
             while (eosAttempts < 200) {
@@ -172,6 +173,8 @@ object VideoTranscoder {
                 }
             }
             drainEncoder(encoder, sink, info, endOfStream = true)
+            // Write anything still queued once the muxer is definitely running.
+            flushAudio(Long.MAX_VALUE)
 
             if (!sink.started) throw IllegalStateException("No video frames were encoded")
             sink.report()
@@ -843,15 +846,22 @@ object VideoTranscoder {
                 buffer.get(bytes)
                 samples.add(AudioSample(bytes, info.presentationTimeUs))
             }
-            for (clip in clips) {
-                val pcm = AudioMixdown.decode(context, clip)
-                if (pcm != null && pcm.isNotEmpty()) {
-                    encoder.encode(pcm, offsetUs) { buffer, info -> collect(buffer, info) }
-                } else {
-                    android.util.Log.w(
-                        "EBX-TRANSCODE", "clip has no decodable audio at ${clip.startUs}"
-                    )
+            for ((index, clip) in clips.withIndex()) {
+                var chunks = 0
+                var pcmFrames = 0L
+                val first = samples.size
+                val ok = AudioMixdown.decodeTo(context, clip) { pcm, withinUs ->
+                    chunks++
+                    pcmFrames += pcm.size / AudioMixdown.CHANNELS
+                    encoder.encode(pcm, offsetUs + withinUs) { buffer, info ->
+                        collect(buffer, info)
+                    }
                 }
+                android.util.Log.w(
+                    "EBX-TRANSCODE",
+                    "audio clip $index window=${clip.startUs}..${clip.endUs} ok=$ok " +
+                        "chunks=$chunks pcmFrames=$pcmFrames encoded=${samples.size - first}"
+                )
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }

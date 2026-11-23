@@ -7,7 +7,6 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -28,7 +27,7 @@ internal object AudioMixdown {
     const val CHANNELS = 2
 
     private const val TIMEOUT_US = 10_000L
-    private const val BIT_RATE = 128_000
+    const val BIT_RATE = 128_000
 
     fun hasAudioTrack(context: Context, path: String): Boolean {
         val extractor = MediaExtractor()
@@ -91,15 +90,28 @@ internal object AudioMixdown {
         else -> 3
     }
 
-    /** Decodes one clip window to 48 kHz stereo 16-bit PCM, or null if silent. */
-    fun decode(context: Context, clip: TimelineClip): ShortArray? {
+    /**
+     * Decodes one clip window and hands every chunk of 48 kHz stereo 16-bit PCM
+     * to [emit], together with that chunk's offset inside the clip.
+     *
+     * Streaming matters: buffering a whole clip's PCM needs tens of megabytes
+     * for a few minutes of audio, and on a phone that ends in an
+     * OutOfMemoryError which was silently swallowed — leaving the longest clip
+     * silent while shorter ones still worked.
+     */
+    fun decodeTo(
+        context: Context,
+        clip: TimelineClip,
+        emit: (ShortArray, Long) -> Unit
+    ): Boolean {
         val extractor = MediaExtractor()
         var descriptor: ParcelFileDescriptor? = null
         var decoder: MediaCodec? = null
+        var emittedFrames = 0L
         try {
             descriptor = context.contentResolver.openFileDescriptor(
                 Uri.fromFile(File(clip.sourcePath)), "r"
-            ) ?: return null
+            ) ?: return false
             extractor.setDataSource(descriptor.fileDescriptor)
 
             var trackIndex = -1
@@ -113,9 +125,9 @@ internal object AudioMixdown {
                     break
                 }
             }
-            val source = trackFormat ?: return null
-            if (trackIndex < 0) return null
-            val mime = source.getString(MediaFormat.KEY_MIME) ?: return null
+            val source = trackFormat ?: return false
+            if (trackIndex < 0) return false
+            val mime = source.getString(MediaFormat.KEY_MIME) ?: return false
 
             extractor.selectTrack(trackIndex)
             decoder = MediaCodec.createDecoderByType(mime)
@@ -131,7 +143,6 @@ internal object AudioMixdown {
             if (rate <= 0) rate = SAMPLE_RATE
             if (channels <= 0) channels = CHANNELS
 
-            val raw = ByteArrayOutputStream()
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
@@ -188,13 +199,25 @@ internal object AudioMixdown {
                                     pts += skip * 1_000_000L / rate
                                 }
                             }
-                            if (pts > clip.endUs) frames = 0
+                            if (pts > clip.endUs) {
+                                frames = 0
+                            } else if (frames > 0) {
+                                // Never run past the end of the cut window.
+                                val room = ((clip.endUs - pts) * rate / 1_000_000L).toInt()
+                                if (room < frames) frames = room.coerceAtLeast(0)
+                            }
                             if (frames > 0) {
                                 buffer.position(start)
-                                buffer.limit(start + frames * bytesPerFrame)
-                                val bytes = ByteArray(frames * bytesPerFrame)
-                                buffer.get(bytes)
-                                raw.write(bytes)
+                                val take = min(frames * bytesPerFrame, buffer.remaining())
+                                if (take > 0) {
+                                    val chunk = ByteArray(take)
+                                    buffer.get(chunk)
+                                    val pcm = resampleChunk(chunk, rate, channels, floatPcm)
+                                    if (pcm.isNotEmpty()) {
+                                        emit(pcm, emittedFrames * 1_000_000L / SAMPLE_RATE)
+                                        emittedFrames += pcm.size / CHANNELS
+                                    }
+                                }
                             }
                         }
                     }
@@ -213,12 +236,9 @@ internal object AudioMixdown {
                     }.getOrDefault(false)
                 }
             }
-
-            val bytes = raw.toByteArray()
-            if (bytes.isEmpty()) return null
-            return resample(bytes, rate, channels, floatPcm)
+            return emittedFrames > 0L
         } catch (_: Throwable) {
-            return null
+            return emittedFrames > 0L
         } finally {
             decoder?.let { runCatching { it.stop() } }
             decoder?.let { runCatching { it.release() } }
@@ -227,8 +247,8 @@ internal object AudioMixdown {
         }
     }
 
-    /** Converts any PCM layout to interleaved 48 kHz stereo 16-bit. */
-    private fun resample(
+    /** Converts one chunk of any PCM layout to interleaved 48 kHz stereo 16-bit. */
+    private fun resampleChunk(
         raw: ByteArray,
         sourceRate: Int,
         sourceChannels: Int,
@@ -281,18 +301,19 @@ internal class AacEncoder {
     private val info = MediaCodec.BufferInfo()
 
     /**
-     * Format for `MediaMuxer.addTrack`. The encoder publishes the real one
-     * (with its own AudioSpecificConfig) immediately after `start()`; reading
-     * it avoids handing the muxer a hand-written config that might not match
-     * the samples.
+     * Format for `MediaMuxer.addTrack`. Built from the parameters we configured
+     * the encoder with (AAC-LC, 48 kHz, stereo) rather than read back before
+     * the encoder has produced a frame — some codecs publish a format there
+     * with no AudioSpecificConfig, which makes the muxer write an undecodable
+     * track. `0x11 0x90` is the exact ASC for this configuration.
      */
-    val trackFormat: MediaFormat
+    val trackFormat: MediaFormat = AudioMixdown.trackFormat()
 
     init {
         val format = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC, AudioMixdown.SAMPLE_RATE, AudioMixdown.CHANNELS
         ).apply {
-            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, AudioMixdown.BIT_RATE)
             setInteger(
                 MediaFormat.KEY_AAC_PROFILE,
                 MediaCodecInfo.CodecProfileLevel.AACObjectLC
@@ -301,18 +322,6 @@ internal class AacEncoder {
         }
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         codec.start()
-
-        var published: MediaFormat? = null
-        var attempts = 0
-        while (published == null && attempts < 100) {
-            attempts++
-            val index = codec.dequeueOutputBuffer(info, 5_000L)
-            when {
-                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> published = codec.outputFormat
-                index >= 0 -> codec.releaseOutputBuffer(index, false)
-            }
-        }
-        trackFormat = published ?: AudioMixdown.trackFormat()
     }
 
     fun encode(
@@ -328,7 +337,13 @@ internal class AacEncoder {
             val pts = basePtsUs +
                 offset / AudioMixdown.CHANNELS * 1_000_000L / AudioMixdown.SAMPLE_RATE
             val consumed = feed(pcm, offset, count, pts, write)
-            if (consumed <= 0) return
+            if (consumed <= 0) {
+                android.util.Log.e(
+                    "EBX-TRANSCODE",
+                    "audio encoder stalled: dropped ${pcm.size - offset} samples at $basePtsUs"
+                )
+                return
+            }
             offset += consumed
             drain(endOfStream = false, write)
         }
@@ -362,11 +377,16 @@ internal class AacEncoder {
         write: (ByteBuffer, MediaCodec.BufferInfo) -> Unit
     ): Int {
         var attempts = 0
-        while (attempts < 100) {
+        while (attempts < 200) {
             attempts++
             val index = codec.dequeueInputBuffer(10_000L)
             if (index >= 0) {
-                val buffer = codec.getInputBuffer(index) ?: return 0
+                val buffer = codec.getInputBuffer(index)
+                if (buffer == null) {
+                    // An empty buffer is not fatal: release it and keep trying.
+                    codec.queueInputBuffer(index, 0, 0, ptsUs, 0)
+                    continue
+                }
                 buffer.clear()
                 // MediaCodec expects native (little-endian) 16-bit PCM.
                 buffer.order(ByteOrder.LITTLE_ENDIAN)
@@ -374,7 +394,10 @@ internal class AacEncoder {
                 // 1024-frame chunk; overflow here used to abort the export.
                 val capacityShorts = buffer.capacity() / 2
                 val take = min(count, capacityShorts)
-                if (take <= 0) return 0
+                if (take <= 0) {
+                    codec.queueInputBuffer(index, 0, 0, ptsUs, 0)
+                    continue
+                }
                 buffer.asShortBuffer().put(pcm, offset, take)
                 codec.queueInputBuffer(index, 0, take * 2, ptsUs, 0)
                 return take
