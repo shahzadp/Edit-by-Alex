@@ -42,6 +42,10 @@ object VideoTranscoder {
     private const val BLACK_Y: Byte = 16
     private const val NEUTRAL_UV: Byte = 128.toByte()
 
+    /** Set only when a clip that has an audio track yields no decodable sound. */
+    @Volatile
+    var lastAudioWarning: String? = null
+
     suspend fun stitch(
         context: Context,
         clips: List<TimelineClip>,
@@ -49,6 +53,7 @@ object VideoTranscoder {
         onProgress: (Float) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
+        lastAudioWarning = null
         onProgress(0.01f)
         try {
             Result.success(transcode(context, clips, output, onProgress)).also {
@@ -925,6 +930,13 @@ object VideoTranscoder {
                         "chunks=$chunks pcmFrames=${stats.frames} peak=${stats.peak} " +
                         "encoded=${samples.size - first}"
                 )
+                if (stats.frames == 0L &&
+                    AudioMixdown.hasAudioTrack(context, clip.sourcePath)
+                ) {
+                    val warning = "clip ${index + 1}'s audio could not be decoded"
+                    lastAudioWarning = warning
+                    android.util.Log.e("EBX-TRANSCODE", warning)
+                }
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }

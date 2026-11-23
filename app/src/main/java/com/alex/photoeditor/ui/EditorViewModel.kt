@@ -604,7 +604,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 saveProgress = if (result.isSuccess) 1f else saveProgress
                 if (result.isSuccess) mediaRefreshToken++
                 statusMessage = if (result.isSuccess) {
-                    "Video saved to gallery"
+                    "Video saved to gallery" +
+                        (VideoExportJob.lastWarning?.let { " · $it" } ?: "")
                 } else {
                     "Could not save the video: " +
                         (result.exceptionOrNull()?.message?.take(100) ?: "unknown error")

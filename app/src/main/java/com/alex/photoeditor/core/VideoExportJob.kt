@@ -16,6 +16,10 @@ import java.util.Locale
  */
 object VideoExportJob {
 
+    /** Non-fatal audio problem worth surfacing to the user. */
+    @Volatile
+    var lastWarning: String? = null
+
     suspend fun run(
         context: Context,
         clips: List<TimelineClip>,
@@ -23,8 +27,10 @@ object VideoExportJob {
     ): Result<Uri> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         val output = File(app.cacheDir, "saved_${System.currentTimeMillis()}.mp4")
+        lastWarning = null
         try {
             val encoded = VideoTranscoder.stitch(app, clips, output, onProgress)
+            lastWarning = VideoTranscoder.lastAudioWarning
             if (encoded.isFailure) {
                 return@withContext Result.failure(
                     encoded.exceptionOrNull()

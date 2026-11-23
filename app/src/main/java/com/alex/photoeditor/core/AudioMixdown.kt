@@ -3,6 +3,7 @@ package com.alex.photoeditor.core
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
@@ -106,6 +107,23 @@ internal object AudioMixdown {
         clip: TimelineClip,
         emit: (ShortArray, Long) -> Unit
     ): DecodeStats {
+        val first = decodePass(context, clip, MediaExtractor.SEEK_TO_PREVIOUS_SYNC, emit)
+        if (first.frames > 0) return first
+        // Some audio tracks have start times that make PREVIOUS_SYNC land on an
+        // empty window. A fresh pass from the next sync point recovers them.
+        android.util.Log.w(
+            "EBX-TRANSCODE",
+            "audio retry with NEXT_SYNC for clip at ${clip.startUs}..${clip.endUs}"
+        )
+        return decodePass(context, clip, MediaExtractor.SEEK_TO_NEXT_SYNC, emit)
+    }
+
+    private fun decodePass(
+        context: Context,
+        clip: TimelineClip,
+        seekMode: Int,
+        emit: (ShortArray, Long) -> Unit
+    ): DecodeStats {
         val extractor = MediaExtractor()
         var descriptor: ParcelFileDescriptor? = null
         var decoder: MediaCodec? = null
@@ -133,10 +151,36 @@ internal object AudioMixdown {
             val mime = source.getString(MediaFormat.KEY_MIME) ?: return DecodeStats(0, 0)
 
             extractor.selectTrack(trackIndex)
-            decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(source, null, null, 0)
-            decoder.start()
-            extractor.seekTo(clip.startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            // Prefer the codec the platform picked for this exact track, then
+            // fall back to createDecoderByType. Some devices register several
+            // AAC decoders and only one accepts a particular profile.
+            val candidates = LinkedHashSet<MediaCodec>()
+            runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                    .findDecoderForFormat(source)
+            }.getOrNull()?.let { name ->
+                runCatching { MediaCodec.createByCodecName(name) }
+                    .getOrNull()?.let { candidates.add(it) }
+            }
+            runCatching { MediaCodec.createDecoderByType(mime) }
+                .getOrNull()?.let { candidates.add(it) }
+
+            for (candidate in candidates) {
+                val configured = runCatching {
+                    candidate.configure(source, null, null, 0)
+                    candidate.start()
+                }
+                if (configured.isSuccess) {
+                    decoder = candidate
+                    break
+                }
+                android.util.Log.w(
+                    "EBX-TRANSCODE", "audio decoder rejected: ${configured.exceptionOrNull()?.message}"
+                )
+                runCatching { candidate.release() }
+            }
+            if (decoder == null) return DecodeStats(0, 0)
+            extractor.seekTo(clip.startUs, seekMode)
 
             var rate = runCatching { source.getInteger(MediaFormat.KEY_SAMPLE_RATE) }
                 .getOrDefault(SAMPLE_RATE)

@@ -120,8 +120,9 @@ class VideoExportService : Service() {
             nextToken++
             val success = result.isSuccess
             val detail = result.exceptionOrNull()?.message?.take(100) ?: "unknown error"
+            val warning = VideoExportJob.lastWarning
             val message = if (success) {
-                "Video saved to gallery"
+                "Video saved to gallery" + (warning?.let { " · $it" } ?: "")
             } else {
                 "Could not save the video: $detail"
             }
