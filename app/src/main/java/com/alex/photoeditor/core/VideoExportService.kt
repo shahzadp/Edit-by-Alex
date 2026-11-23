@@ -4,8 +4,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -18,17 +20,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 /**
- * Keeps a video export alive after the editor is closed or the screen is off.
- * The ongoing notification shows real frame-level progress; the terminal one
- * reports success or failure. UI still in the editor observes [state].
+ * Runs in its own process (`:export`) so closing or swiping away the app cannot
+ * freeze the encode. Progress is delivered by explicit broadcasts and a shared
+ * preferences snapshot, because a companion StateFlow is per-process.
  */
 class VideoExportService : Service() {
 
@@ -38,7 +37,6 @@ class VideoExportService : Service() {
         val completed: Boolean = false,
         val success: Boolean = false,
         val message: String? = null,
-        /** Changes on every finished export so observers only react once. */
         val token: Long = 0L
     )
 
@@ -46,19 +44,21 @@ class VideoExportService : Service() {
         private const val CHANNEL_ID = "video_export"
         private const val NOTIFICATION_ID = 7319
         private const val RESULT_NOTIFICATION_ID = 7320
+        private const val PREFS = "video_export_state"
 
         const val ACTION_START = "com.alex.photoeditor.action.EXPORT_VIDEO"
+        const val ACTION_STATE = "com.alex.photoeditor.action.EXPORT_STATE"
+        const val ACTION_QUERY = "com.alex.photoeditor.action.EXPORT_QUERY"
         const val EXTRA_CLIPS = "clips_json"
+        const val EXTRA_TOKEN = "token"
 
-        private val _state = MutableStateFlow(State())
-        val state: StateFlow<State> = _state.asStateFlow()
-        private var nextToken = 0L
+        private const val EXTRA_RUNNING = "running"
+        private const val EXTRA_PROGRESS = "progress"
+        private const val EXTRA_COMPLETED = "completed"
+        private const val EXTRA_SUCCESS = "success"
+        private const val EXTRA_MESSAGE = "message"
 
-        /**
-         * Posts the notification from the click handler itself. Waiting for the
-         * service to be created meant a visible gap of several seconds, and on
-         * aggressive firmwares the service could be frozen in that gap.
-         */
+        /** Posted from the click handler, before the service exists. */
         fun showPendingNotification(context: Context) {
             createChannel(context)
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
@@ -75,22 +75,24 @@ class VideoExportService : Service() {
 
         private fun createChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                val manager = context.getSystemService(NotificationManager::class.java)
                 val channel = NotificationChannel(
                     CHANNEL_ID,
                     "Video export",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply { description = "Progress and result of background video saves" }
-                manager.createNotificationChannel(channel)
+                context.getSystemService(NotificationManager::class.java)
+                    .createNotificationChannel(channel)
             }
         }
 
-        fun start(context: Context, clips: List<TimelineClip>): Boolean {
+        fun start(context: Context, clips: List<TimelineClip>, token: Long): Boolean {
             if (clips.isEmpty()) return false
             showPendingNotification(context)
+            saveSnapshot(context, State(running = true, token = token))
             val intent = Intent(context, VideoExportService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_CLIPS, Json.encodeToString(clips))
+                putExtra(EXTRA_TOKEN, token)
             }
             return try {
                 ContextCompat.startForegroundService(context, intent)
@@ -100,90 +102,70 @@ class VideoExportService : Service() {
                 false
             }
         }
+
+        /** Read on app startup to recover an export still running in :export. */
+        fun snapshot(context: Context): State {
+            val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return State(
+                running = p.getBoolean(EXTRA_RUNNING, false),
+                progress = p.getFloat(EXTRA_PROGRESS, 0f),
+                completed = p.getBoolean(EXTRA_COMPLETED, false),
+                success = p.getBoolean(EXTRA_SUCCESS, false),
+                message = p.getString(EXTRA_MESSAGE, null),
+                token = p.getLong(EXTRA_TOKEN, 0L)
+            )
+        }
+
+        private fun saveSnapshot(context: Context, state: State) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean(EXTRA_RUNNING, state.running)
+                .putFloat(EXTRA_PROGRESS, state.progress)
+                .putBoolean(EXTRA_COMPLETED, state.completed)
+                .putBoolean(EXTRA_SUCCESS, state.success)
+                .putString(EXTRA_MESSAGE, state.message)
+                .putLong(EXTRA_TOKEN, state.token)
+                .apply()
+        }
+
+        fun stateFrom(intent: Intent): State = State(
+            running = intent.getBooleanExtra(EXTRA_RUNNING, false),
+            progress = intent.getFloatExtra(EXTRA_PROGRESS, 0f),
+            completed = intent.getBooleanExtra(EXTRA_COMPLETED, false),
+            success = intent.getBooleanExtra(EXTRA_SUCCESS, false),
+            message = intent.getStringExtra(EXTRA_MESSAGE),
+            token = intent.getLongExtra(EXTRA_TOKEN, 0L)
+        )
     }
 
-    // IO rather than Main: onStartCommand runs on the main thread, and an IO
-    // dispatcher guarantees the export starts even if that thread is busy
-    // tearing down the UI while the user is leaving the app.
+    // IO so the coroutine starts immediately even while the UI is being torn down.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
     private var foregroundStarted = false
+    private var currentToken = 0L
+    private var current = State()
+
+    private val queryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = publish(current)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannel(applicationContext)
-        // Promote to foreground before parsing anything: on strict firmwares a
-        // service that is not foreground immediately gets frozen in the background.
+        // Foreground before parsing anything; a gap here used to get the
+        // service frozen on strict firmwares.
         val notification = notificationBuilder()
             .setContentTitle("Saving video")
             .setContentText("Preparing…")
             .setProgress(0, 0, true)
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
-        }
-        foregroundStarted = true
-        acquireWakeLock()
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_START) {
-            val clips = runCatching {
-                Json.decodeFromString<List<TimelineClip>>(
-                    intent.getStringExtra(EXTRA_CLIPS).orEmpty()
-                )
-            }.getOrElse {
-                android.util.Log.e("EBX-EXPORT", "bad export payload", it)
-                null
-            }
-            if (clips.isNullOrEmpty()) stopSelf() else launch(clips)
-        }
-        return START_NOT_STICKY
-    }
-
-    private fun launch(clips: List<TimelineClip>) {
-        _state.value = State(running = true, progress = 0f)
-        showProgress(0f)
-        scope.launch {
-            val result = VideoExportJob.run(applicationContext, clips) { progress ->
-                _state.value = _state.value.copy(progress = progress)
-                showProgress(progress)
-            }
-            releaseWakeLock()
-            nextToken++
-            val success = result.isSuccess
-            val detail = result.exceptionOrNull()?.message?.take(100) ?: "unknown error"
-            val warning = VideoExportJob.lastWarning
-            val message = if (success) {
-                "Video saved to gallery" + (warning?.let { " · $it" } ?: "")
-            } else {
-                "Could not save the video: $detail"
-            }
-            _state.value = State(
-                running = false,
-                progress = if (success) 1f else _state.value.progress,
-                completed = true,
-                success = success,
-                message = message,
-                token = nextToken
-            )
-            showResult(message, success)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-    }
-
-    private fun acquireWakeLock() {
-        // Without a partial wake lock the CPU can suspend as soon as the screen
-        // goes off and the encoder appears frozen until the app is reopened.
+        promoteToForeground(notification)
+        ContextCompat.registerReceiver(
+            this, queryReceiver, IntentFilter(ACTION_QUERY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         wakeLock = runCatching {
             getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "EditByAlex:VideoExport")
@@ -194,6 +176,85 @@ class VideoExportService : Service() {
         }.getOrElse {
             android.util.Log.w("EBX-EXPORT", "no wake lock: ${it.message}")
             null
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_START) {
+            currentToken = intent.getLongExtra(EXTRA_TOKEN, 0L)
+            val clips = runCatching {
+                Json.decodeFromString<List<TimelineClip>>(
+                    intent.getStringExtra(EXTRA_CLIPS).orEmpty()
+                )
+            }.getOrElse {
+                android.util.Log.e("EBX-EXPORT", "bad export payload", it)
+                null
+            }
+            if (clips.isNullOrEmpty()) {
+                stopSelf()
+            } else {
+                publish(State(running = true, token = currentToken))
+                launch(clips)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun launch(clips: List<TimelineClip>) {
+        scope.launch {
+            val result = VideoExportJob.run(applicationContext, clips) { progress ->
+                publish(current.copy(progress = progress))
+            }
+            val success = result.isSuccess
+            val detail = result.exceptionOrNull()?.message?.take(100) ?: "unknown error"
+            val warning = VideoExportJob.lastWarning
+            val message = if (success) {
+                "Video saved to gallery" + (warning?.let { " · $it" } ?: "")
+            } else {
+                "Could not save the video: $detail"
+            }
+            publish(
+                State(
+                    running = false,
+                    progress = if (success) 1f else current.progress,
+                    completed = true,
+                    success = success,
+                    message = message,
+                    token = currentToken
+                )
+            )
+            showResult(message, success)
+            wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+            wakeLock = null
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+    }
+
+    /** Persists state for a later app process, broadcasts it, updates the row. */
+    private fun publish(state: State) {
+        current = state
+        saveSnapshot(applicationContext, state)
+        val broadcast = Intent(ACTION_STATE).setPackage(packageName)
+            .putExtra(EXTRA_RUNNING, state.running)
+            .putExtra(EXTRA_PROGRESS, state.progress)
+            .putExtra(EXTRA_COMPLETED, state.completed)
+            .putExtra(EXTRA_SUCCESS, state.success)
+            .putExtra(EXTRA_MESSAGE, state.message)
+            .putExtra(EXTRA_TOKEN, state.token)
+        sendBroadcast(broadcast)
+        if (state.running) showProgress(state.progress)
+    }
+
+    private fun promoteToForeground(notification: android.app.Notification) {
+        foregroundStarted = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID, notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
     }
 
@@ -222,35 +283,17 @@ class VideoExportService : Service() {
             .setOnlyAlertOnce(true)
             .build()
         if (!foregroundStarted) {
-            foregroundStarted = true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                // Android 14+ requires the type declared in the manifest.
-                startForeground(
-                    NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            promoteToForeground(notification)
         } else {
-            // Repeating startForeground on every frame is throttled by some
-            // firmwares; a normal notify still updates the same live row.
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION_ID, notification)
         }
     }
 
-    private fun releaseWakeLock() {
-        wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
-        wakeLock = null
-    }
-
     private fun showResult(message: String, success: Boolean) {
         val notification = notificationBuilder()
             .setContentTitle(if (success) "Video saved" else "Video save failed")
-            .setContentText(
-                if (success) "Saved to your gallery — tap to open" else message
-            )
+            .setContentText(if (success) "Saved to your gallery — tap to open" else message)
             .setOngoing(false)
             .setAutoCancel(true)
             .setPriority(
@@ -263,7 +306,9 @@ class VideoExportService : Service() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
+        runCatching { unregisterReceiver(queryReceiver) }
+        wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wakeLock = null
         scope.cancel()
         super.onDestroy()
     }

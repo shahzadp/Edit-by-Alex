@@ -1,13 +1,18 @@
 package com.alex.photoeditor.ui
 
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alex.photoeditor.core.ColorGrade
@@ -551,52 +556,72 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var saveProgress by mutableStateOf(0f)
         private set
 
-    private var exportObserver: Job? = null
-    private var lastExportToken = 0L
+    private var exportReceiver: BroadcastReceiver? = null
+    private var exportToken = 0L
 
     init {
-        // Returning to a still-running export after the editor was closed.
-        if (VideoExportService.state.value.running) {
+        // The service lives in :export, so a new app process recovers the
+        // snapshot and keeps reporting into this UI over broadcasts.
+        val snapshot = VideoExportService.snapshot(getApplication())
+        if (snapshot.running) {
             isSavingVideo = true
-            saveProgress = VideoExportService.state.value.progress
-            lastExportToken = VideoExportService.state.value.token
-            watchExport()
+            saveProgress = snapshot.progress
+            watchExport(snapshot.token)
         }
     }
 
-    /** Mirrors the export service into editor state, reacting once per result. */
-    private fun watchExport() {
-        exportObserver?.cancel()
-        exportObserver = viewModelScope.launch {
-            VideoExportService.state.collect { state ->
+    private fun unregisterExportReceiver() {
+        exportReceiver?.let { receiver ->
+            runCatching { getApplication<Application>().unregisterReceiver(receiver) }
+        }
+        exportReceiver = null
+    }
+
+    /** Mirrors the :export service into editor state via explicit broadcasts. */
+    private fun watchExport(token: Long) {
+        unregisterExportReceiver()
+        exportToken = token
+        val app = getApplication<Application>()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val state = VideoExportService.stateFrom(intent)
+                if (state.token != exportToken) return
                 if (state.running) {
                     isSavingVideo = true
                     saveProgress = state.progress
-                } else if (state.completed && state.token != lastExportToken) {
-                    lastExportToken = state.token
+                } else if (state.completed) {
                     isSavingVideo = false
                     saveProgress = if (state.success) 1f else state.progress
                     if (state.success) mediaRefreshToken++
                     statusMessage = state.message
-                    cancel()
+                    unregisterExportReceiver()
                 }
             }
         }
+        exportReceiver = receiver
+        ContextCompat.registerReceiver(
+            app, receiver, IntentFilter(VideoExportService.ACTION_STATE),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        // Ask for the latest state in case a broadcast was missed.
+        runCatching {
+            app.sendBroadcast(Intent(VideoExportService.ACTION_QUERY).setPackage(app.packageName))
+        }
     }
 
-    /** Exports through a foreground service so the save survives leaving the editor. */
+    /** Exports in a separate process so closing the app cannot stop the save. */
     fun saveVideoToGallery() {
         if (isSavingVideo || videoClips.isEmpty()) return
         val app = getApplication<Application>()
         val clips = videoClips.toList()
+        val token = System.currentTimeMillis()
         isSavingVideo = true
         saveProgress = 0f
-        lastExportToken = VideoExportService.state.value.token
-        watchExport()
+        watchExport(token)
 
         // A few OEM firmwares refuse foreground-service starts in some states.
         // The same job then runs on the app's own coroutine scope instead.
-        if (!VideoExportService.start(app, clips)) {
+        if (!VideoExportService.start(app, clips, token)) {
             viewModelScope.launch {
                 android.util.Log.w("EBX-SAVE", "export service unavailable; using in-app export")
                 val result = VideoExportJob.run(app, clips) { saveProgress = it }
@@ -610,7 +635,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     "Could not save the video: " +
                         (result.exceptionOrNull()?.message?.take(100) ?: "unknown error")
                 }
-                exportObserver?.cancel()
+                unregisterExportReceiver()
             }
         }
     }
@@ -1601,6 +1626,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        unregisterExportReceiver()
         super.onCleared()
         repository.release()
         exportBitmap?.recycle()

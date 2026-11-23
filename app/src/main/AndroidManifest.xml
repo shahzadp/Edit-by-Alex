@@ -63,6 +63,7 @@
         <service
             android:name=".core.VideoExportService"
             android:exported="false"
+            android:process=":export"
             android:foregroundServiceType="mediaProcessing" />
 
         <!-- Grants temporary read access when sharing an exported image. -->
