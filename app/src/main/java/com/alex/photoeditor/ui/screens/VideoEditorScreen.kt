@@ -1,11 +1,13 @@
 package com.alex.photoeditor.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -55,6 +57,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -62,6 +65,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -127,6 +131,7 @@ fun VideoEditorScreen(
     var scrubbing by remember { mutableStateOf(false) }
     var videoAspect by remember { mutableStateOf(16f / 9f) }
     var saveMenuOpen by remember { mutableStateOf(false) }
+    var showBatteryPrompt by remember { mutableStateOf(false) }
 
     // Upgrades skipped onboarding, so ask for notifications once at the first
     // save. The export starts either way; a denied notification is not fatal.
@@ -137,13 +142,54 @@ fun VideoEditorScreen(
         android.util.Log.w("EBX-SAVE", "notification permission granted=$granted")
         vm.saveVideoToGallery()
     }
-    fun requestSave() {
+
+    fun startSave() {
         if (!hasNotificationPermission(context) && !NotificationAskPrefs.asked(context)) {
             NotificationAskPrefs.markAsked(context)
             notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             vm.saveVideoToGallery()
         }
+    }
+
+    fun requestSave() {
+        // Some firmwares freeze the export process when the app is closed. The
+        // exemption is asked once; the save starts immediately either way.
+        if (!ignoresBatteryOptimizations(context) && !BatteryAskPrefs.asked(context)) {
+            BatteryAskPrefs.markAsked(context)
+            showBatteryPrompt = true
+        }
+        startSave()
+    }
+
+    if (showBatteryPrompt) {
+        AlertDialog(
+            onDismissRequest = { showBatteryPrompt = false },
+            title = { Text("Keep saving in the background") },
+            text = {
+                Text(
+                    "Your phone may pause a video export when you close the app. " +
+                        "Allow Edit by Alex to ignore battery optimisation so saving " +
+                        "continues without you having to reopen the app. Asked only once."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showBatteryPrompt = false
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:${context.packageName}")
+                            )
+                        )
+                    }
+                }) { Text("Allow in settings") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatteryPrompt = false }) { Text("Not now") }
+            }
+        )
     }
 
     var activeSegment by remember { mutableStateOf(0) }

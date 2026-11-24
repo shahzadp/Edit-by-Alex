@@ -143,6 +143,7 @@ class VideoExportService : Service() {
     private var foregroundStarted = false
     private var currentToken = 0L
     private var current = State()
+    private var startedAt = 0L
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = publish(current)
@@ -181,6 +182,7 @@ class VideoExportService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_START) {
+            startedAt = System.currentTimeMillis()
             currentToken = intent.getLongExtra(EXTRA_TOKEN, 0L)
             val clips = runCatching {
                 Json.decodeFromString<List<TimelineClip>>(
@@ -277,7 +279,9 @@ class VideoExportService : Service() {
         val percent = (progress * 100).toInt().coerceIn(0, 100)
         val notification = notificationBuilder()
             .setContentTitle("Saving video")
-            .setContentText("$percent% — you can leave the app")
+            .setContentText(
+                "$percent% · ${(System.currentTimeMillis() - startedAt) / 1000}s elapsed"
+            )
             .setProgress(100, percent, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

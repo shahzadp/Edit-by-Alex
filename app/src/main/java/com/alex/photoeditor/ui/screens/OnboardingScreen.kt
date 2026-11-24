@@ -94,6 +94,25 @@ object NotificationAskPrefs {
     }
 }
 
+/** One-time battery-exemption ask for aggressive firmwares. */
+object BatteryAskPrefs {
+    private const val KEY = "battery_exemption_asked_once"
+
+    fun asked(context: Context): Boolean =
+        context.getSharedPreferences("edit_by_alex_onboarding", Context.MODE_PRIVATE)
+            .getBoolean(KEY, false)
+
+    fun markAsked(context: Context) {
+        context.getSharedPreferences("edit_by_alex_onboarding", Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY, true).apply()
+    }
+}
+
+internal fun ignoresBatteryOptimizations(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+        context.getSystemService(android.os.PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(context.packageName)
+
 /** Android 13+ gates notifications, which report background video saves. */
 internal fun hasNotificationPermission(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
