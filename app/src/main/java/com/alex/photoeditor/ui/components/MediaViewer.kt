@@ -15,6 +15,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -50,14 +51,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -367,14 +367,21 @@ private fun VideoPage(
     var isPlaying by remember(item.id) { mutableStateOf(false) }
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
-    var scrubPosition by remember(item.id) { mutableStateOf<Float?>(null) }
     var aspect by remember(item.id) { mutableStateOf(16f / 9f) }
+
+    // A seek is asynchronous; ignore the poller briefly so it cannot drag the
+    // thumb back to the old position right after the user released it.
+    var seekSettleUntil by remember(item.id) { mutableStateOf(0L) }
 
     // Poll position only while playing; a sleeping Compose screen should not
     // burn frames reading a player it is not watching.
     LaunchedEffect(isPlaying, videoView) {
         while (isPlaying) {
-            videoView?.let { position = it.currentPosition.toLong() }
+            videoView?.let { view ->
+                if (System.currentTimeMillis() >= seekSettleUntil) {
+                    position = view.currentPosition.toLong()
+                }
+            }
             delay(200)
         }
     }
@@ -531,26 +538,18 @@ private fun VideoPage(
                     .padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
                 Text(
-                    formatDuration(scrubPosition?.toLong() ?: position),
+                    formatDuration(position),
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White
                 )
-                Slider(
-                    value = scrubPosition ?: position.coerceAtMost(duration).toFloat(),
-                    onValueChange = { scrubPosition = it },
-                    onValueChangeFinished = {
-                        scrubPosition?.let { value ->
-                            videoView?.seekTo(value.toInt())
-                            position = value.toLong()
-                        }
-                        scrubPosition = null
+                StrictSeekBar(
+                    positionMs = position,
+                    durationMs = duration,
+                    onSeek = { target ->
+                        videoView?.seekTo(target.toInt())
+                        position = target
+                        seekSettleUntil = System.currentTimeMillis() + 900
                     },
-                    valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                    ),
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp)
@@ -561,6 +560,89 @@ private fun VideoPage(
                     color = Color.White.copy(alpha = 0.8f)
                 )
             }
+        }
+    }
+}
+
+/**
+ * Seek bar that lands exactly where the finger was released. Material's Slider
+ * insets the thumb and can fire its finished callback after the position poller
+ * has already written the old time back, so the thumb drifted away from the
+ * release point. Here the fraction is taken straight from the pointer position
+ * and the poller is suppressed while the player applies the seek.
+ */
+@Composable
+private fun StrictSeekBar(
+    positionMs: Long,
+    durationMs: Long,
+    onSeek: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val duration = durationMs.coerceAtLeast(1L)
+    var dragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+    val fraction = if (dragging) {
+        dragFraction
+    } else {
+        (positionMs.toFloat() / duration).coerceIn(0f, 1f)
+    }
+
+    Box(
+        modifier = modifier
+            .height(30.dp)
+            // A tap seeks to exactly the tapped pixel.
+            .pointerInput(duration) {
+                detectTapGestures { offset ->
+                    val target = (offset.x / size.width.coerceAtLeast(1) * duration)
+                        .toLong().coerceIn(0L, duration)
+                    onSeek(target)
+                }
+            }
+            // A drag follows the finger and seeks to the exact release pixel.
+            .pointerInput(duration) {
+                var value = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragging = true
+                        value = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        dragFraction = value
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        value = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        dragFraction = value
+                        change.consume()
+                    },
+                    onDragEnd = {
+                        dragging = false
+                        onSeek((value * duration).toLong().coerceIn(0L, duration))
+                    },
+                    onDragCancel = { dragging = false }
+                )
+            },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.3f))
+        )
+        Box(
+            Modifier
+                .fillMaxWidth(fraction)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(MaterialTheme.colorScheme.primary)
+        )
+        Box(Modifier.fillMaxWidth(fraction)) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .size(14.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
         }
     }
 }
@@ -601,7 +683,7 @@ private fun AudioPage(
     var isPlaying by remember(item.id) { mutableStateOf(false) }
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
-    var scrubPosition by remember(item.id) { mutableStateOf<Float?>(null) }
+    var seekSettleUntil by remember(item.id) { mutableStateOf(0L) }
 
     val art by produceState<Bitmap?>(initialValue = null, item.id) {
         value = MediaStoreRepository.loadThumbnail(context, item, 512)
@@ -649,7 +731,11 @@ private fun AudioPage(
 
     LaunchedEffect(isPlaying, player) {
         while (isPlaying) {
-            player?.let { position = runCatching { it.currentPosition.toLong() }.getOrDefault(position) }
+            player?.let { mp ->
+                if (System.currentTimeMillis() >= seekSettleUntil) {
+                    position = runCatching { mp.currentPosition.toLong() }.getOrDefault(position)
+                }
+            }
             delay(400)
         }
     }
@@ -728,28 +814,19 @@ private fun AudioPage(
 
         Spacer(Modifier.height(20.dp))
 
-        val currentPosition = scrubPosition ?: position.coerceAtMost(duration).toFloat()
-        Slider(
-            value = currentPosition,
-            onValueChange = { scrubPosition = it },
-            onValueChangeFinished = {
-                scrubPosition?.let { value ->
-                    player?.seekTo(value.toInt())
-                    position = value.toLong()
-                }
-                scrubPosition = null
+        StrictSeekBar(
+            positionMs = position,
+            durationMs = duration,
+            onSeek = { target ->
+                player?.seekTo(target.toInt())
+                position = target
+                seekSettleUntil = System.currentTimeMillis() + 900
             },
-            valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = MaterialTheme.colorScheme.primary,
-                inactiveTrackColor = Color.White.copy(alpha = 0.25f)
-            ),
             modifier = Modifier.fillMaxWidth()
         )
         Row(modifier = Modifier.fillMaxWidth()) {
             Text(
-                formatDuration(scrubPosition?.toLong() ?: position),
+                formatDuration(position),
                 style = MaterialTheme.typography.labelSmall,
                 color = Color.White.copy(alpha = 0.7f)
             )
