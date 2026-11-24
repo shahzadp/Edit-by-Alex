@@ -519,6 +519,17 @@ fun VideoEditorScreen(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
                 )
+                Spacer(Modifier.height(6.dp))
+                TextButton(
+                    onClick = { vm.cancelVideoExport() },
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text(
+                        "Cancel save",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 

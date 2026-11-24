@@ -49,6 +49,7 @@ class VideoExportService : Service() {
         const val ACTION_START = "com.alex.photoeditor.action.EXPORT_VIDEO"
         const val ACTION_STATE = "com.alex.photoeditor.action.EXPORT_STATE"
         const val ACTION_QUERY = "com.alex.photoeditor.action.EXPORT_QUERY"
+        const val ACTION_CANCEL = "com.alex.photoeditor.action.EXPORT_CANCEL"
         const val EXTRA_CLIPS = "clips_json"
         const val EXTRA_TOKEN = "token"
 
@@ -144,9 +145,24 @@ class VideoExportService : Service() {
     private var currentToken = 0L
     private var current = State()
     private var startedAt = 0L
+    private val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val queryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = publish(current)
+    }
+
+    private val cancelReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            cancelled.set(true)
+            val notification = notificationBuilder()
+                .setContentTitle("Cancelling video export…")
+                .setContentText("Finishing the current frame")
+                .setProgress(0, 0, true)
+                .setOngoing(true)
+                .build()
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, notification)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -165,6 +181,10 @@ class VideoExportService : Service() {
         promoteToForeground(notification)
         ContextCompat.registerReceiver(
             this, queryReceiver, IntentFilter(ACTION_QUERY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        ContextCompat.registerReceiver(
+            this, cancelReceiver, IntentFilter(ACTION_CANCEL),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         wakeLock = runCatching {
@@ -203,17 +223,52 @@ class VideoExportService : Service() {
     }
 
     private fun launch(clips: List<TimelineClip>) {
+        cancelled.set(false)
         scope.launch {
-            val result = VideoExportJob.run(applicationContext, clips) { progress ->
-                publish(current.copy(progress = progress))
+            // Some firmwares throttle notification updates from a background
+            // process. Refreshing on a timer keeps the row alive and shows the
+            // elapsed seconds so a real freeze is obvious.
+            val heartbeat = launch {
+                while (current.running) {
+                    kotlinx.coroutines.delay(20_000)
+                    if (!current.running) break
+                    showProgress(current.progress)
+                    wakeLock?.let { lock ->
+                        if (!lock.isHeld) runCatching { lock.acquire(6 * 60 * 60 * 1000L) }
+                    }
+                }
             }
-            val success = result.isSuccess
-            val detail = result.exceptionOrNull()?.message?.take(100) ?: "unknown error"
-            val warning = VideoExportJob.lastWarning
-            val message = if (success) {
-                "Video saved to gallery" + (warning?.let { " · $it" } ?: "")
-            } else {
-                "Could not save the video: $detail"
+
+            val attempted = runCatching {
+                VideoExportJob.run(applicationContext, clips) { progress ->
+                    if (cancelled.get()) throw ExportCancelled()
+                    publish(current.copy(progress = progress))
+                }
+            }
+            heartbeat.cancel()
+
+            val wasCancelled = cancelled.get() ||
+                attempted.exceptionOrNull() is ExportCancelled
+            val result = attempted.getOrNull()
+            val success: Boolean
+            val message: String
+            when {
+                wasCancelled -> {
+                    success = false
+                    message = "Export cancelled"
+                }
+                result?.isSuccess == true -> {
+                    success = true
+                    val warning = VideoExportJob.lastWarning
+                    message = "Video saved to gallery" +
+                        (warning?.let { " · $it" } ?: "")
+                }
+                else -> {
+                    success = false
+                    val detail = (result?.exceptionOrNull() ?: attempted.exceptionOrNull())
+                        ?.message?.take(100) ?: "unknown error"
+                    message = "Could not save the video: $detail"
+                }
             }
             publish(
                 State(
@@ -225,7 +280,10 @@ class VideoExportService : Service() {
                     token = currentToken
                 )
             )
-            showResult(message, success)
+            showResult(
+                if (wasCancelled) "Export cancelled" else if (success) "Video saved" else "Video save failed",
+                message, success
+            )
             wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
             wakeLock = null
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -285,6 +343,14 @@ class VideoExportService : Service() {
             .setProgress(100, percent, false)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(
+                android.R.drawable.ic_delete,
+                "Cancel",
+                PendingIntent.getBroadcast(
+                    this, 2, Intent(ACTION_CANCEL).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
             .build()
         if (!foregroundStarted) {
             promoteToForeground(notification)
@@ -294,9 +360,9 @@ class VideoExportService : Service() {
         }
     }
 
-    private fun showResult(message: String, success: Boolean) {
+    private fun showResult(title: String, message: String, success: Boolean) {
         val notification = notificationBuilder()
-            .setContentTitle(if (success) "Video saved" else "Video save failed")
+            .setContentTitle(title)
             .setContentText(if (success) "Saved to your gallery — tap to open" else message)
             .setOngoing(false)
             .setAutoCancel(true)
@@ -311,6 +377,7 @@ class VideoExportService : Service() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(queryReceiver) }
+        runCatching { unregisterReceiver(cancelReceiver) }
         wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
         wakeLock = null
         scope.cancel()

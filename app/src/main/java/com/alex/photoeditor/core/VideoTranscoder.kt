@@ -63,6 +63,8 @@ object VideoTranscoder {
                 )
             }
         } catch (t: Throwable) {
+            // Cancellation is a control signal, not an export failure.
+            if (t is kotlinx.coroutines.CancellationException) throw t
             val where = t.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" }
             android.util.Log.e(
                 "EBX-TRANSCODE",

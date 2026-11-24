@@ -2,6 +2,7 @@ package com.alex.photoeditor.core
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -14,6 +15,9 @@ import java.util.Locale
  * The caller owns the progress reporting and the notification; this object only
  * turns a timeline into a file in the gallery.
  */
+/** Thrown from the progress callback when the user cancels a save. */
+class ExportCancelled : CancellationException("Export cancelled")
+
 object VideoExportJob {
 
     /** Non-fatal audio problem worth surfacing to the user. */
@@ -54,6 +58,7 @@ object VideoExportJob {
                 Result.success(uri)
             }
         } catch (t: Throwable) {
+            if (t is CancellationException) throw t
             Result.failure(t)
         } finally {
             // The gallery already holds a copy; the staging file is pure waste.

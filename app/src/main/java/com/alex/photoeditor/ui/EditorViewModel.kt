@@ -640,6 +640,20 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Asks the :export process to stop; the broadcast works across processes. */
+    fun cancelVideoExport() {
+        val app = getApplication<Application>()
+        runCatching {
+            app.sendBroadcast(
+                Intent(VideoExportService.ACTION_CANCEL).setPackage(app.packageName)
+            )
+        }
+        isSavingVideo = false
+        saveProgress = 0f
+        statusMessage = "Export cancelled"
+        unregisterExportReceiver()
+    }
+
     // ---------------------------------------------------------- video drafts
 
     private fun currentVideoDraft(): VideoDraft {
