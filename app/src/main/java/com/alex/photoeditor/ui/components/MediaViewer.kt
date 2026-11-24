@@ -369,9 +369,11 @@ private fun VideoPage(
     var duration by remember(item.id) { mutableStateOf(0L) }
     var aspect by remember(item.id) { mutableStateOf(16f / 9f) }
 
-    // A seek is asynchronous; ignore the poller briefly so it cannot drag the
-    // thumb back to the old position right after the user released it.
+    // A seek is asynchronous, and short clips have so few keyframes that the
+    // player can report a stale position for over a second. Hold the thumb at
+    // the user's chosen time until the player actually catches up to it.
     var seekSettleUntil by remember(item.id) { mutableStateOf(0L) }
+    var seekTarget by remember(item.id) { mutableStateOf<Long?>(null) }
 
     // Poll position only while playing; a sleeping Compose screen should not
     // burn frames reading a player it is not watching.
@@ -379,7 +381,12 @@ private fun VideoPage(
         while (isPlaying) {
             videoView?.let { view ->
                 if (System.currentTimeMillis() >= seekSettleUntil) {
-                    position = view.currentPosition.toLong()
+                    val actual = view.currentPosition.toLong()
+                    val target = seekTarget
+                    if (target == null || kotlin.math.abs(actual - target) <= 400L) {
+                        position = actual
+                        seekTarget = null
+                    }
                 }
             }
             delay(200)
@@ -548,7 +555,8 @@ private fun VideoPage(
                     onSeek = { target ->
                         videoView?.seekTo(target.toInt())
                         position = target
-                        seekSettleUntil = System.currentTimeMillis() + 900
+                        seekTarget = target
+                        seekSettleUntil = System.currentTimeMillis() + 300
                     },
                     modifier = Modifier
                         .weight(1f)
@@ -684,6 +692,7 @@ private fun AudioPage(
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
     var seekSettleUntil by remember(item.id) { mutableStateOf(0L) }
+    var seekTarget by remember(item.id) { mutableStateOf<Long?>(null) }
 
     val art by produceState<Bitmap?>(initialValue = null, item.id) {
         value = MediaStoreRepository.loadThumbnail(context, item, 512)
@@ -733,7 +742,12 @@ private fun AudioPage(
         while (isPlaying) {
             player?.let { mp ->
                 if (System.currentTimeMillis() >= seekSettleUntil) {
-                    position = runCatching { mp.currentPosition.toLong() }.getOrDefault(position)
+                    val actual = runCatching { mp.currentPosition.toLong() }.getOrDefault(position)
+                    val target = seekTarget
+                    if (target == null || kotlin.math.abs(actual - target) <= 400L) {
+                        position = actual
+                        seekTarget = null
+                    }
                 }
             }
             delay(400)
@@ -820,7 +834,8 @@ private fun AudioPage(
             onSeek = { target ->
                 player?.seekTo(target.toInt())
                 position = target
-                seekSettleUntil = System.currentTimeMillis() + 900
+                seekTarget = target
+                seekSettleUntil = System.currentTimeMillis() + 300
             },
             modifier = Modifier.fillMaxWidth()
         )
