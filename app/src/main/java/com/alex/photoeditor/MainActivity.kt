@@ -126,10 +126,15 @@ class MainActivity : ComponentActivity() {
                     vm.consumeShareRequest()
                 }
 
-                // One-time onboarding asks for the two special permissions,
-                // then the normal gate keeps the app honest if storage access
-                // is revoked later. Onboarding itself never appears again.
-                var onboardingDone by remember { mutableStateOf(OnboardingPrefs.isDone(context)) }
+                // Onboarding asks for all special permissions once. Existing
+                // installs get one refresh for notification / battery access,
+                // then the normal gate keeps storage access honest.
+                var onboardingDone by remember {
+                    mutableStateOf(
+                        !OnboardingPrefs.isDone(context) ||
+                            OnboardingPrefs.needsPermissionRefresh(context)
+                    )
+                }
                 if (!onboardingDone) {
                     OnboardingScreen(onFinished = { onboardingDone = true })
                 } else {

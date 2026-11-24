@@ -27,6 +27,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GetApp
 import androidx.compose.material.icons.filled.Notifications
@@ -61,14 +62,20 @@ import com.alex.photoeditor.ui.components.hasAllFilesAccess
 object OnboardingPrefs {
     private const val PREFS = "edit_by_alex_onboarding"
     private const val KEY_DONE = "done_v1"
+    private const val KEY_REFRESH = "permissions_refresh_v1"
 
     fun isDone(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_DONE, false)
 
+    /** Existing installs see onboarding once more for the new permissions. */
+    fun needsPermissionRefresh(context: Context): Boolean =
+        isDone(context) && !context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_REFRESH, false)
+
     fun markDone(context: Context) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_DONE, true).apply()
+            .edit().putBoolean(KEY_DONE, true).putBoolean(KEY_REFRESH, true).apply()
     }
 }
 
@@ -113,6 +120,36 @@ internal fun ignoresBatteryOptimizations(context: Context): Boolean =
         context.getSystemService(android.os.PowerManager::class.java)
             .isIgnoringBatteryOptimizations(context.packageName)
 
+/**
+ * Some firmwares ignore ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS entirely.
+ * Try the direct dialog, then the system list, then the app info page, so the
+ * user always lands somewhere they can actually change the setting.
+ */
+internal fun openBatterySettings(context: Context) {
+    val pkg = Uri.parse("package:${context.packageName}")
+    val attempts = listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg)
+    )
+    for (intent in attempts) {
+        if (intent.resolveActivity(context.packageManager) != null) {
+            runCatching {
+                context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
+    }
+}
+
+internal fun openAppInfo(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}")
+    )
+    runCatching { context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+}
+
 /** Android 13+ gates notifications, which report background video saves. */
 internal fun hasNotificationPermission(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -131,6 +168,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
     var storageGranted by remember { mutableStateOf(hasAllFilesAccess(context)) }
     var installGranted by remember { mutableStateOf(canInstallApks(context)) }
     var notificationsGranted by remember { mutableStateOf(hasNotificationPermission(context)) }
+    var batteryGranted by remember { mutableStateOf(ignoresBatteryOptimizations(context)) }
 
     val legacyLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -147,6 +185,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
                 storageGranted = hasAllFilesAccess(context)
                 installGranted = canInstallApks(context)
                 notificationsGranted = hasNotificationPermission(context)
+                batteryGranted = ignoresBatteryOptimizations(context)
             }
         }
         lifecycle.addObserver(observer)
@@ -204,7 +243,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "These permissions let the app browse your files, install APKs you find and report background video saves. You'll only be asked once.",
+                "These settings let the app browse your files, install APKs, report video saves and keep exporting in the background. You'll only be asked once.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -243,9 +282,20 @@ fun OnboardingScreen(onFinished: () -> Unit) {
                     notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             )
+            Spacer(Modifier.height(12.dp))
+            PermissionCard(
+                granted = batteryGranted,
+                icon = Icons.Filled.BatteryFull,
+                title = "Background saving",
+                description = "Stops your phone from pausing a video export when the app is closed. Strongly recommended.",
+                buttonLabel = "Enable in settings",
+                onClick = { openBatterySettings(context) }
+            )
             Spacer(Modifier.height(28.dp))
             Button(
                 onClick = {
+                    if (!notificationsGranted) notificationsGranted = hasNotificationPermission(context)
+                    if (!batteryGranted) batteryGranted = ignoresBatteryOptimizations(context)
                     OnboardingPrefs.markDone(context)
                     onFinished()
                 },
@@ -257,7 +307,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
             if (!storageGranted || !installGranted) {
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    "Grant storage and install access to continue. Notifications are optional.",
+                    "Grant storage and install access to continue. Notifications and battery exemption are recommended.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center

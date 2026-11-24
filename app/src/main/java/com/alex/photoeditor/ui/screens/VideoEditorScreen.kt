@@ -1,13 +1,10 @@
 package com.alex.photoeditor.ui.screens
 
 import android.Manifest
-import android.content.Intent
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
-import android.net.Uri
 import android.os.Build
-import android.provider.Settings
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -176,18 +173,17 @@ fun VideoEditorScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showBatteryPrompt = false
-                    runCatching {
-                        context.startActivity(
-                            Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}")
-                            )
-                        )
-                    }
-                }) { Text("Allow in settings") }
+                    openBatterySettings(context)
+                }) { Text("Open battery settings") }
             },
             dismissButton = {
-                TextButton(onClick = { showBatteryPrompt = false }) { Text("Not now") }
+                Row {
+                    TextButton(onClick = {
+                        showBatteryPrompt = false
+                        openAppInfo(context)
+                    }) { Text("App info") }
+                    TextButton(onClick = { showBatteryPrompt = false }) { Text("Not now") }
+                }
             }
         )
     }
