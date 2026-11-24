@@ -16,7 +16,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
@@ -70,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -369,35 +371,24 @@ private fun VideoPage(
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
     var aspect by remember(item.id) { mutableStateOf(16f / 9f) }
+    var scrubbing by remember(item.id) { mutableStateOf(false) }
+    var videoRotation by remember(item.id) { mutableStateOf(0) }
     var mediaPlayer by remember(item.id) { mutableStateOf<MediaPlayer?>(null) }
-    var scrubAt by remember(item.id) { mutableStateOf<Long?>(null) }
-    var scrubBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+    var lastScrubTime by remember(item.id) { mutableStateOf(0L) }
 
-    // Show the actual frame under the finger while scrubbing. MediaPlayer alone
-    // cannot render a frame at an arbitrary time on short, sparse-keyframe
-    // clips, so the preview comes from the decoder directly.
-    LaunchedEffect(scrubAt) {
-        val timeMs = scrubAt
-        if (timeMs == null) {
-            scrubBitmap = null
-            return@LaunchedEffect
+    // SEEK_CLOSEST decodes to the requested frame instead of snapping to the
+    // two or three keyframes a short clip has. The editor already uses this.
+    fun seekPrecise(targetMs: Long) {
+        val mp = mediaPlayer ?: return
+        val ms = targetMs.coerceAtLeast(0L)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { mp.seekTo(ms, MediaPlayer.SEEK_CLOSEST) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { mp.seekTo(ms.toInt()) }
         }
-        delay(60)
-        val frame = withContext(Dispatchers.IO) {
-            val retriever = MediaMetadataRetriever()
-            runCatching {
-                retriever.setDataSource(context, item.uri)
-                retriever.getFrameAtTime(
-                    timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
-                )
-            }.getOrNull().also { runCatching { retriever.release() } }
-        }
-        if (scrubAt == timeMs) scrubBitmap = frame
     }
 
-    // A seek is asynchronous, and short clips have so few keyframes that the
-    // player can report a stale position for over a second. Hold the thumb at
-    // the user's chosen time until the player actually catches up to it.
     var seekSettleUntil by remember(item.id) { mutableStateOf(0L) }
     var seekTarget by remember(item.id) { mutableStateOf<Long?>(null) }
 
@@ -406,7 +397,7 @@ private fun VideoPage(
     LaunchedEffect(isPlaying, videoView) {
         while (isPlaying) {
             videoView?.let { view ->
-                if (System.currentTimeMillis() >= seekSettleUntil) {
+                if (!scrubbing && System.currentTimeMillis() >= seekSettleUntil) {
                     val actual = view.currentPosition.toLong()
                     val target = seekTarget
                     if (target == null || kotlin.math.abs(actual - target) <= 400L) {
@@ -493,6 +484,7 @@ private fun VideoPage(
                                     retriever.release()
                                 }
                             }.getOrDefault(0)
+                            videoRotation = rotation
                             aspect = if (rotation == 90 || rotation == 270) {
                                 videoH.toFloat() / videoW.toFloat()
                             } else {
@@ -518,15 +510,6 @@ private fun VideoPage(
                 modifier = Modifier.width(fittedW).height(fittedH)
             )
 
-            // Frame under the finger while scrubbing.
-            scrubBitmap?.let { frame ->
-                Image(
-                    bitmap = frame.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.width(fittedW).height(fittedH)
-                )
-            }
         }
 
         // Tap the frame toggles playback; the controls stay out of the way
@@ -590,19 +573,21 @@ private fun VideoPage(
                     positionMs = position,
                     durationMs = duration,
                     onSeek = { target ->
-                        val player = mediaPlayer
-                        if (player != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            // MediaPlayer.SEEK_TO_CLOSEST_SYNC == 2 (API 26+)
-                            player.seekTo(target.toLong(), 2)
-                        } else {
-                            videoView?.seekTo(target.toInt())
-                        }
+                        seekPrecise(target)
                         position = target
                         seekTarget = target
-                        seekSettleUntil = System.currentTimeMillis() + 300
-                        scrubAt = null
+                        seekSettleUntil = System.currentTimeMillis() + 200
+                        scrubbing = false
                     },
-                    onScrub = { target -> scrubAt = target },
+                    onScrub = { target ->
+                        scrubbing = true
+                        val now = System.currentTimeMillis()
+                        if (now - lastScrubTime >= 60L) {
+                            lastScrubTime = now
+                            seekPrecise(target)
+                            position = target
+                        }
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp)
@@ -654,36 +639,30 @@ private fun StrictSeekBar(
     Box(
         modifier = modifier
             .height(30.dp)
-            // A tap seeks to exactly the tapped pixel.
+            // One gesture detector handles both taps and drags. Two separate
+            // pointerInput modifiers cannot work here: the first consumes the
+            // down event, so the drag detector never starts and no frames are
+            // shown while moving the playhead.
             .pointerInput(duration) {
-                detectTapGestures { offset ->
-                    val value = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var value = (down.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    dragging = true
+                    dragFraction = value
                     onScrub((value * duration).toLong().coerceIn(0L, duration))
-                    commit(value)
-                }
-            }
-            // A drag follows the finger and seeks to the exact release pixel.
-            .pointerInput(duration) {
-                var value = 0f
-                detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        dragging = true
-                        value = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        dragFraction = value
-                        onScrub((value * duration).toLong().coerceIn(0L, duration))
-                    },
-                    onHorizontalDrag = { change, _ ->
+                    while (true) {
+                        // awaitPointerEvent is a member of AwaitPointerEventScope.
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
                         value = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         dragFraction = value
                         onScrub((value * duration).toLong().coerceIn(0L, duration))
                         change.consume()
-                    },
-                    onDragEnd = {
-                        dragging = false
-                        commit(value)
-                    },
-                    onDragCancel = { dragging = false }
-                )
+                        if (!change.pressed) break
+                    }
+                    dragging = false
+                    commit(value)
+                }
             },
         contentAlignment = Alignment.CenterStart
     ) {
