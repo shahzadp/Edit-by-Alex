@@ -8,6 +8,7 @@ import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.util.Log
 import android.view.ViewGroup
 import android.widget.VideoView
@@ -368,6 +369,31 @@ private fun VideoPage(
     var position by remember(item.id) { mutableStateOf(0L) }
     var duration by remember(item.id) { mutableStateOf(0L) }
     var aspect by remember(item.id) { mutableStateOf(16f / 9f) }
+    var mediaPlayer by remember(item.id) { mutableStateOf<MediaPlayer?>(null) }
+    var scrubAt by remember(item.id) { mutableStateOf<Long?>(null) }
+    var scrubBitmap by remember(item.id) { mutableStateOf<Bitmap?>(null) }
+
+    // Show the actual frame under the finger while scrubbing. MediaPlayer alone
+    // cannot render a frame at an arbitrary time on short, sparse-keyframe
+    // clips, so the preview comes from the decoder directly.
+    LaunchedEffect(scrubAt) {
+        val timeMs = scrubAt
+        if (timeMs == null) {
+            scrubBitmap = null
+            return@LaunchedEffect
+        }
+        delay(60)
+        val frame = withContext(Dispatchers.IO) {
+            val retriever = MediaMetadataRetriever()
+            runCatching {
+                retriever.setDataSource(context, item.uri)
+                retriever.getFrameAtTime(
+                    timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                )
+            }.getOrNull().also { runCatching { retriever.release() } }
+        }
+        if (scrubAt == timeMs) scrubBitmap = frame
+    }
 
     // A seek is asynchronous, and short clips have so few keyframes that the
     // player can report a stale position for over a second. Hold the thumb at
@@ -440,6 +466,7 @@ private fun VideoPage(
                         setVideoURI(item.uri)
                         setOnPreparedListener { mp ->
                             prepared = true
+                            mediaPlayer = mp
                             duration = mp.duration.toLong()
                             mp.isLooping = false
                             // Never stretch the picture to fill our box.
@@ -490,6 +517,16 @@ private fun VideoPage(
                 },
                 modifier = Modifier.width(fittedW).height(fittedH)
             )
+
+            // Frame under the finger while scrubbing.
+            scrubBitmap?.let { frame ->
+                Image(
+                    bitmap = frame.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.width(fittedW).height(fittedH)
+                )
+            }
         }
 
         // Tap the frame toggles playback; the controls stay out of the way
@@ -553,11 +590,19 @@ private fun VideoPage(
                     positionMs = position,
                     durationMs = duration,
                     onSeek = { target ->
-                        videoView?.seekTo(target.toInt())
+                        val player = mediaPlayer
+                        if (player != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            // MediaPlayer.SEEK_TO_CLOSEST_SYNC == 2 (API 26+)
+                            player.seekTo(target.toLong(), 2)
+                        } else {
+                            videoView?.seekTo(target.toInt())
+                        }
                         position = target
                         seekTarget = target
                         seekSettleUntil = System.currentTimeMillis() + 300
+                        scrubAt = null
                     },
+                    onScrub = { target -> scrubAt = target },
                     modifier = Modifier
                         .weight(1f)
                         .padding(horizontal = 8.dp)
@@ -584,15 +629,26 @@ private fun StrictSeekBar(
     positionMs: Long,
     durationMs: Long,
     onSeek: (Long) -> Unit,
+    onScrub: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val duration = durationMs.coerceAtLeast(1L)
     var dragging by remember { mutableStateOf(false) }
     var dragFraction by remember { mutableFloatStateOf(0f) }
+    var lastCommit by remember { mutableStateOf(0L) }
     val fraction = if (dragging) {
         dragFraction
     } else {
         (positionMs.toFloat() / duration).coerceIn(0f, 1f)
+    }
+
+    fun commit(value: Float) {
+        val target = (value * duration).toLong().coerceIn(0L, duration)
+        // A tap and the end of a tiny drag can both fire; commit once.
+        val now = System.currentTimeMillis()
+        if (now - lastCommit < 150L) return
+        lastCommit = now
+        onSeek(target)
     }
 
     Box(
@@ -601,9 +657,9 @@ private fun StrictSeekBar(
             // A tap seeks to exactly the tapped pixel.
             .pointerInput(duration) {
                 detectTapGestures { offset ->
-                    val target = (offset.x / size.width.coerceAtLeast(1) * duration)
-                        .toLong().coerceIn(0L, duration)
-                    onSeek(target)
+                    val value = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    onScrub((value * duration).toLong().coerceIn(0L, duration))
+                    commit(value)
                 }
             }
             // A drag follows the finger and seeks to the exact release pixel.
@@ -614,15 +670,17 @@ private fun StrictSeekBar(
                         dragging = true
                         value = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         dragFraction = value
+                        onScrub((value * duration).toLong().coerceIn(0L, duration))
                     },
                     onHorizontalDrag = { change, _ ->
                         value = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         dragFraction = value
+                        onScrub((value * duration).toLong().coerceIn(0L, duration))
                         change.consume()
                     },
                     onDragEnd = {
                         dragging = false
-                        onSeek((value * duration).toLong().coerceIn(0L, duration))
+                        commit(value)
                     },
                     onDragCancel = { dragging = false }
                 )
@@ -837,6 +895,7 @@ private fun AudioPage(
                 seekTarget = target
                 seekSettleUntil = System.currentTimeMillis() + 300
             },
+            onScrub = { },
             modifier = Modifier.fillMaxWidth()
         )
         Row(modifier = Modifier.fillMaxWidth()) {
