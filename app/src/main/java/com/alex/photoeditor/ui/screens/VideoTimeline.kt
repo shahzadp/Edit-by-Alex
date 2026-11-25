@@ -6,7 +6,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -45,7 +44,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,7 +78,7 @@ private val LEAD_IN: Dp = 24.dp
 
 private const val MIN_ZOOM = 6f
 private const val MAX_ZOOM = 200f
-private const val DEFAULT_ZOOM = 24f
+private const val DEFAULT_ZOOM = 12f
 
 /**
  * CapCut-style timeline: the playhead sits close to the left edge and the
@@ -101,6 +99,7 @@ fun ExtendedTimeline(
     onScrubEnd: () -> Unit,
     onMoveVideo: (String, Long) -> Unit,
     onTrimVideo: (String, Boolean, Long) -> Unit,
+    onToggleMute: (String) -> Unit,
     onMoveAudio: (String, Long) -> Unit,
     onTrimAudio: (String, Boolean, Long) -> Unit,
     onAddVideo: () -> Unit,
@@ -110,7 +109,7 @@ fun ExtendedTimeline(
     isStitching: Boolean
 ) {
     // dp per second: bigger means zoomed in.
-    var zoom by rememberSaveable { mutableStateOf(DEFAULT_ZOOM) }
+    var zoom by remember { mutableStateOf(DEFAULT_ZOOM) }
     val scroll = rememberScrollState()
     val density = LocalDensity.current
 
@@ -253,9 +252,6 @@ fun ExtendedTimeline(
                                 leftPad = LEAD_IN,
                                 zoom = zoom,
                                 selectedId = selectedClipId,
-                                onSelect = { clip ->
-                                    onSelectVideo(clip, clip.effectiveTimelineStartUs)
-                                },
                                 onMove = onMoveVideo,
                                 onTrim = onTrimVideo
                             )
@@ -265,9 +261,6 @@ fun ExtendedTimeline(
                                 leftPad = LEAD_IN,
                                 zoom = zoom,
                                 selectedId = selectedClipId,
-                                onSelect = { clip ->
-                                    onSelectAudio(clip, clip.effectiveTimelineStartUs)
-                                },
                                 onMove = onMoveAudio,
                                 onTrim = onTrimAudio
                             )
@@ -311,11 +304,21 @@ fun ExtendedTimeline(
                         val contentX = x + scroll.value
                         val atUs = ((contentX - leadInPx) /
                             (zoom * density.density) * 1_000_000f).toLong()
+                        val muteEdge = with(density) { 20.dp.toPx() }
                         when (y) {
                             in videoTop..videoBottom -> videoClips.firstOrNull {
                                 atUs in it.effectiveTimelineStartUs..
                                     (it.effectiveTimelineStartUs + it.durationUs)
-                            }?.let { onSelectVideo(it, atUs) }
+                            }?.let { clip ->
+                                val localX = contentX - leadInPx -
+                                    clip.effectiveTimelineStartUs / 1_000_000f *
+                                    zoom * density.density
+                                if (localX in 0f..muteEdge && y - videoTop <= muteEdge) {
+                                    onToggleMute(clip.id)
+                                } else {
+                                    onSelectVideo(clip, atUs)
+                                }
+                            }
                             in audioTop..audioBottom -> audioClips.firstOrNull {
                                 atUs in it.effectiveTimelineStartUs..
                                     (it.effectiveTimelineStartUs + it.durationUs)
@@ -420,7 +423,6 @@ private fun VideoRow(
     leftPad: Dp,
     zoom: Float,
     selectedId: String?,
-    onSelect: (TimelineClip) -> Unit,
     onMove: (String, Long) -> Unit,
     onTrim: (String, Boolean, Long) -> Unit
 ) {
@@ -480,7 +482,6 @@ private fun VideoRow(
                                 }
                             )
                         }
-                        .clickable { onSelect(clip) }
                 ) {
                     val frame by produceState<Bitmap?>(
                         initialValue = null,
@@ -520,8 +521,7 @@ private fun VideoRow(
                             .background(
                                 if (clip.muted) Color.Black.copy(alpha = 0.8f)
                                 else Color.Transparent
-                            )
-                            .clickable { onSelect(clip) },
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -571,7 +571,6 @@ private fun AudioRow(
     leftPad: Dp,
     zoom: Float,
     selectedId: String?,
-    onSelect: (TimelineClip) -> Unit,
     onMove: (String, Long) -> Unit,
     onTrim: (String, Boolean, Long) -> Unit
 ) {
@@ -638,8 +637,7 @@ private fun AudioRow(
                                     change.consume()
                                 }
                             )
-                        }
-                        .clickable { onSelect(clip) },
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

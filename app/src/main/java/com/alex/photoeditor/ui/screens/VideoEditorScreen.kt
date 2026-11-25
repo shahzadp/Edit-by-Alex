@@ -782,26 +782,33 @@ fun VideoEditorScreen(
                 isPlaying = isPlaying,
                 selectedClipId = selectedClipId,
                 onSelectVideo = { clip, atUs ->
-                    clipActionHint = null
-                    selectedClipId = clip.id
-                    // Selecting a clip moves the playhead to the exact frame
-                    // the user tapped, so the action bar matches the preview.
-                    if (isPlaying) {
-                        player?.pause()
-                        isPlaying = false
-                        syncAddedAudio(play = false)
+                    if (selectedClipId == clip.id) {
+                        // Tapping the selected strip again closes its bar.
+                        selectedClipId = null
+                        clipActionHint = null
+                    } else {
+                        clipActionHint = null
+                        selectedClipId = clip.id
+                        // Selecting moves the playhead to the exact frame the
+                        // user tapped, so the bar matches the preview.
+                        if (isPlaying) {
+                            player?.pause()
+                            isPlaying = false
+                            syncAddedAudio(play = false)
+                        }
+                        vm.setVideoPlayhead(atUs.coerceIn(
+                            clip.effectiveTimelineStartUs,
+                            clip.effectiveTimelineStartUs + clip.durationUs
+                        ))
+                        seekTimeline(vm.videoPlayheadUs)
+                        scrubbing = false
                     }
-                    vm.setVideoPlayhead(atUs.coerceIn(
-                        clip.effectiveTimelineStartUs,
-                        clip.effectiveTimelineStartUs + clip.durationUs
-                    ))
-                    seekTimeline(vm.videoPlayheadUs)
-                    scrubbing = false
                 },
                 onSelectAudio = { clip, _ ->
+                    selectedClipId = if (selectedClipId == clip.id) null else clip.id
                     clipActionHint = null
-                    selectedClipId = clip.id
                 },
+                onToggleMute = { id -> vm.toggleVideoClipMute(id) },
                 onScrub = { us ->
                     // Scrolling the timeline is scrubbing: stop playback and
                     // leave it stopped until the user presses play again.

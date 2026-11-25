@@ -131,7 +131,10 @@ fun EditorScreen(
                 .padding(
                     top = safeArea.top,
                     start = safeArea.start,
-                    end = safeArea.end
+                    end = safeArea.end,
+                    // With the bottom nav hidden in the video editor, the
+                    // editor owns the gesture area below the clip action bar.
+                    bottom = if (vm.showVideoEditor) safeArea.bottom else 0.dp
                 )
         ) {
                 when {
@@ -194,11 +197,15 @@ fun EditorScreen(
             )
         }
 
-        AppBottomNavBar(
-            gallerySelected = vm.showGallery,
-            onSelectEditor = vm::closeGallery,
-            onSelectGallery = vm::openGallery
-        )
+        // The video editor is a full-screen destination: no bottom tabs.
+        // The selected clip's action bar uses this space instead.
+        if (!vm.showVideoEditor) {
+            AppBottomNavBar(
+                gallerySelected = vm.showGallery,
+                onSelectEditor = vm::closeGallery,
+                onSelectGallery = vm::openGallery
+            )
+        }
     }
 
     if (vm.showExportSheet) {
