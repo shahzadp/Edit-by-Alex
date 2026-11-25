@@ -19,6 +19,7 @@
          progress notification, including when the editor is closed. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Keeps the CPU awake while a frame-exact export runs screen-off. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -58,13 +59,13 @@
             </intent-filter>
         </activity>
 
-        <!-- Encoding runs here so a save survives closing the editor or
-             locking the screen. Android 14+ requires the mediaProcessing type. -->
+        <!-- Foreground service for exports. Same process as the app (like
+             LibreCuts, which is reliable on this device). Android 14+ requires
+             a declared type matching the startForeground() call. -->
         <service
             android:name=".core.VideoExportService"
             android:exported="false"
-            android:process=":export"
-            android:foregroundServiceType="mediaProcessing" />
+            android:foregroundServiceType="dataSync|mediaProcessing" />
 
         <!-- Grants temporary read access when sharing an exported image. -->
         <provider

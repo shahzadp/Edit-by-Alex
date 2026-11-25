@@ -24,17 +24,31 @@ object VideoExportJob {
     @Volatile
     var lastWarning: String? = null
 
+    /** AAC packets produced by the last export. */
+    @Volatile
+    var lastAudioPackets = 0
+
     suspend fun run(
         context: Context,
-        clips: List<TimelineClip>,
+        request: VideoExportRequest,
         onProgress: (Float) -> Unit
     ): Result<Uri> = withContext(Dispatchers.IO) {
         val app = context.applicationContext
         val output = File(app.cacheDir, "saved_${System.currentTimeMillis()}.mp4")
         lastWarning = null
+        lastAudioPackets = 0
         try {
-            val encoded = VideoTranscoder.stitch(app, clips, output, onProgress)
+            val encoded = VideoTranscoder.stitch(
+                app,
+                request.videoClips,
+                output,
+                onProgress,
+                replacementAudio = if (request.audioClips.isNotEmpty()) {
+                    request.audioClips
+                } else emptyList()
+            )
             lastWarning = VideoTranscoder.lastAudioWarning
+            lastAudioPackets = VideoTranscoder.lastAudioPackets
             if (encoded.isFailure) {
                 return@withContext Result.failure(
                     encoded.exceptionOrNull()
@@ -59,7 +73,15 @@ object VideoExportJob {
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            Result.failure(t)
+            // FFmpegKit wraps the real UnsatisfiedLinkError as a cause. Surface
+            // the chain so a native load failure is diagnosable without logcat.
+            val detail = generateSequence<Throwable>(t) { it.cause }
+                .toList()
+                .asReversed()
+                .mapNotNull { it.message?.take(240) }
+                .take(3)
+                .joinToString(" | ")
+            Result.failure(IllegalStateException(detail, t))
         } finally {
             // The gallery already holds a copy; the staging file is pure waste.
             output.delete()

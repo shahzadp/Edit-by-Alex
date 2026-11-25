@@ -85,9 +85,6 @@ android {
 
     buildTypes {
         release {
-            // R8 shrinks, renames and strips dead code. Without this the
-            // release APK shipped with every class, method and field name
-            // intact - the source laid out in readable form.
             isMinifyEnabled = true
             isShrinkResources = true
 

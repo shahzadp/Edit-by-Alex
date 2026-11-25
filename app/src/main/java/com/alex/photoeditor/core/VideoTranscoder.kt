@@ -46,17 +46,25 @@ object VideoTranscoder {
     @Volatile
     var lastAudioWarning: String? = null
 
+    /** How many AAC packets the last mixdown produced; 0 means no audio track. */
+    @Volatile
+    var lastAudioPackets = 0
+
     suspend fun stitch(
         context: Context,
         clips: List<TimelineClip>,
         output: File,
-        onProgress: (Float) -> Unit = {}
+        onProgress: (Float) -> Unit = {},
+        replacementAudio: List<TimelineClip> = emptyList()
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         lastAudioWarning = null
+        lastAudioPackets = 0
         onProgress(0.01f)
         try {
-            Result.success(transcode(context, clips, output, onProgress)).also {
+            Result.success(
+                transcode(context, clips, output, onProgress, replacementAudio)
+            ).also {
                 android.util.Log.w(
                     "EBX-TRANSCODE",
                     "export took ${System.currentTimeMillis() - startedAt} ms"
@@ -85,7 +93,8 @@ object VideoTranscoder {
         context: Context,
         clips: List<TimelineClip>,
         output: File,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        replacementAudio: List<TimelineClip>
     ): File {
         val active = clips.filter { it.durationUs > 0L }
         if (active.isEmpty()) throw IllegalStateException("The timeline is empty")
@@ -96,7 +105,10 @@ object VideoTranscoder {
 
         // A single clip that is simply the whole file is already exact; copy it
         // instead of burning minutes of encoding.
-        if (active.size == 1 && active.first().startUs <= 0L && first.durationUs > 0L &&
+        // The stream-copy fast path always copies the source's embedded audio,
+        // so it is only valid when original sound is kept and nothing replaces it.
+        if (replacementAudio.isEmpty() && active.none { it.muted } &&
+            active.size == 1 && active.first().startUs <= 0L && first.durationUs > 0L &&
             active.first().endUs >= first.durationUs - 40_000L
         ) {
             onProgress(0.35f)
@@ -118,11 +130,16 @@ object VideoTranscoder {
         // The whole timeline's audio is decoded and encoded up front, before the
         // muxer exists. An audio problem can then never abort the video, and the
         // audio track is only registered when it really has samples.
-        val audio = if (active.any { AudioMixdown.hasAudioTrack(context, it.sourcePath) }) {
-            buildAudio(context, active, onProgress)
-        } else {
-            onProgress(0.15f)
-            Mixdown(null, emptyList())
+        val replacement = replacementAudio.filter { it.durationUs > 0L }
+        val audio = when {
+            replacement.isNotEmpty() -> buildAudio(context, replacement, onProgress)
+            active.any {
+                !it.muted && AudioMixdown.hasAudioTrack(context, it.sourcePath)
+            } -> buildAudio(context, active, onProgress, skipMuted = true)
+            else -> {
+                onProgress(0.15f)
+                Mixdown(null, emptyList())
+            }
         }
 
         // Progress follows timeline time rather than an assumed frame rate, so
@@ -873,7 +890,8 @@ object VideoTranscoder {
     private fun buildAudio(
         context: Context,
         clips: List<TimelineClip>,
-        onProgress: (Float) -> Unit
+        onProgress: (Float) -> Unit,
+        skipMuted: Boolean = false
     ): Mixdown {
         val encoder = runCatching { AacEncoder() }.getOrElse {
             android.util.Log.w("EBX-TRANSCODE", "no audio encoder: ${it.message}")
@@ -917,6 +935,11 @@ object VideoTranscoder {
                 samples.add(AudioSample(bytes, pts))
             }
             for ((index, clip) in clips.withIndex()) {
+                if (skipMuted && clip.muted) {
+                    // Keep the gap in the timeline, just leave it silent.
+                    offsetUs += clip.durationUs
+                    continue
+                }
                 val first = samples.size
                 var chunks = 0
                 val stats = AudioMixdown.decodeTo(context, clip) { pcm, withinUs ->
@@ -942,6 +965,7 @@ object VideoTranscoder {
                 offsetUs += clip.durationUs
             }
             encoder.finish { buffer, info -> collect(buffer, info) }
+            lastAudioPackets = samples.size
             onProgress(0.15f)
             if (samples.isEmpty()) Mixdown(null, emptyList())
             else Mixdown(encoder.trackFormat, samples)

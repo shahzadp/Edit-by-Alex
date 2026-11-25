@@ -1,18 +1,15 @@
 package com.alex.photoeditor.ui
 
 import android.app.Application
-import android.content.BroadcastReceiver
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alex.photoeditor.core.ColorGrade
@@ -47,6 +44,7 @@ import com.alex.photoeditor.core.TimelineClipKind
 import com.alex.photoeditor.core.VideoDraft
 import com.alex.photoeditor.core.VideoDraftStore
 import com.alex.photoeditor.core.VideoExportJob
+import com.alex.photoeditor.core.VideoExportRequest
 import com.alex.photoeditor.core.VideoExportService
 import com.alex.photoeditor.core.VideoStore
 import com.alex.photoeditor.core.VideoTranscoder
@@ -248,6 +246,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var audioClips by mutableStateOf<List<TimelineClip>>(emptyList())
         private set
+
     var videoDurationUs by mutableStateOf(0L)
         private set
     var videoPlayheadUs by mutableStateOf(0L)
@@ -270,7 +269,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val path: String,
         /** Where this clip starts in [path], in microseconds. */
         val startUs: Long,
-        val durationUs: Long
+        val durationUs: Long,
+        val muted: Boolean = false
     )
 
     /**
@@ -360,7 +360,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val clips = videoClips
         if (clips.isEmpty()) return
         videoPreviewSegments = clips.map {
-            VideoPreviewSegment(it.sourcePath, it.startUs, it.durationUs)
+            VideoPreviewSegment(it.sourcePath, it.startUs, it.durationUs, it.muted)
         }
         isPreparingPreview = false
     }
@@ -461,30 +461,69 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Imports an audio file to play alongside the timeline. */
+    /** Imports an audio file to replace the source videos' own sound. */
     fun addAudioClip(uri: Uri) {
         viewModelScope.launch {
-            val file = VideoStore.import(getApplication(), uri)
+            val file = runCatching { VideoStore.import(getApplication(), uri) }
+                .getOrElse {
+                    statusMessage = "Could not add that audio file"
+                    return@launch
+                }
             val length = VideoStore.durationUs(file)
-            if (length <= 0L) {
-                // Audio files have no video metadata duration; use the player.
-                pushVideoHistory()
-                audioClips = audioClips + TimelineClip(
-                    sourcePath = file.absolutePath,
-                    kind = TimelineClipKind.AUDIO,
-                    startUs = 0L,
-                    endUs = videoDurationUs
-                )
+            val window = if (length > 0L) length else videoDurationUs
+            pushVideoHistory()
+            // A soundtrack replaces the source videos' sound. Per-clip flags
+            // keep this reversible and let the user unmute one clip later.
+            videoClips = videoClips.map { it.copy(muted = true) }
+            audioClips = audioClips + TimelineClip(
+                sourcePath = file.absolutePath,
+                kind = TimelineClipKind.AUDIO,
+                startUs = 0L,
+                endUs = window.coerceAtLeast(MIN_CLIP_US * 2)
+            )
+            statusMessage = if (window > videoDurationUs) {
+                "Audio added — trim it to the video length if needed"
             } else {
-                pushVideoHistory()
-                audioClips = audioClips + TimelineClip(
-                    sourcePath = file.absolutePath,
-                    kind = TimelineClipKind.AUDIO,
-                    startUs = 0L,
-                    endUs = length
-                )
+                "Audio added — original video sound muted"
             }
         }
+    }
+
+    /** Toggles the sound of one video clip without touching added audio. */
+    fun toggleVideoClipMute(id: String) {
+        pushVideoHistory()
+        videoClips = videoClips.map {
+            if (it.id == id) it.copy(muted = !it.muted) else it
+        }
+        rebuildPreview()
+    }
+
+    /** Shortens the added audio window from one side by [deltaUs]. */
+    fun trimAudioClip(id: String, fromStart: Boolean, deltaUs: Long = 1_000_000L) {
+        val clip = audioClips.firstOrNull { it.id == id } ?: return
+        val available = VideoStore.durationUs(File(clip.sourcePath))
+            .takeIf { it > 0L } ?: clip.endUs
+        val minLength = MIN_CLIP_US * 2
+        var start = clip.startUs
+        var end = clip.endUs
+        if (fromStart) {
+            start = (start + deltaUs).coerceAtMost(end - minLength)
+        } else {
+            end = (end - deltaUs).coerceAtLeast(start + minLength)
+        }
+        start = start.coerceAtLeast(0L)
+        end = end.coerceAtMost(available)
+        if (start == clip.startUs && end == clip.endUs) return
+        pushVideoHistory()
+        audioClips = audioClips.map {
+            if (it.id == id) it.copy(startUs = start, endUs = end) else it
+        }
+    }
+
+    fun removeAudioClip(id: String) {
+        if (audioClips.none { it.id == id }) return
+        pushVideoHistory()
+        audioClips = audioClips.filterNot { it.id == id }
     }
 
     fun undoVideoEdit() {
@@ -556,36 +595,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var saveProgress by mutableStateOf(0f)
         private set
 
-    private var exportReceiver: BroadcastReceiver? = null
     private var exportToken = 0L
 
     init {
-        // The service lives in :export, so a new app process recovers the
-        // snapshot and keeps reporting into this UI over broadcasts.
-        val snapshot = VideoExportService.snapshot(getApplication())
-        if (snapshot.running) {
-            isSavingVideo = true
-            saveProgress = snapshot.progress
-            watchExport(snapshot.token)
-        }
-    }
-
-    private fun unregisterExportReceiver() {
-        exportReceiver?.let { receiver ->
-            runCatching { getApplication<Application>().unregisterReceiver(receiver) }
-        }
-        exportReceiver = null
-    }
-
-    /** Mirrors the :export service into editor state via explicit broadcasts. */
-    private fun watchExport(token: Long) {
-        unregisterExportReceiver()
-        exportToken = token
-        val app = getApplication<Application>()
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) {
-                val state = VideoExportService.stateFrom(intent)
-                if (state.token != exportToken) return
+        // Service and UI now share one process: observe its state directly.
+        viewModelScope.launch {
+            VideoExportService.state.collect { state ->
+                if (state.token != exportToken) return@collect
                 if (state.running) {
                     isSavingVideo = true
                     saveProgress = state.progress
@@ -594,53 +610,30 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                     saveProgress = if (state.success) 1f else state.progress
                     if (state.success) mediaRefreshToken++
                     statusMessage = state.message
-                    unregisterExportReceiver()
                 }
             }
         }
-        exportReceiver = receiver
-        ContextCompat.registerReceiver(
-            app, receiver, IntentFilter(VideoExportService.ACTION_STATE),
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        // Ask for the latest state in case a broadcast was missed.
-        runCatching {
-            app.sendBroadcast(Intent(VideoExportService.ACTION_QUERY).setPackage(app.packageName))
-        }
     }
 
-    /** Exports in a separate process so closing the app cannot stop the save. */
+    /** Exports through the foreground service — there is no in-app fallback. */
     fun saveVideoToGallery() {
         if (isSavingVideo || videoClips.isEmpty()) return
         val app = getApplication<Application>()
-        val clips = videoClips.toList()
+        val request = VideoExportRequest(
+            videoClips = videoClips.toList(),
+            audioClips = audioClips.toList()
+        )
         val token = System.currentTimeMillis()
+        exportToken = token
         isSavingVideo = true
         saveProgress = 0f
-        watchExport(token)
-
-        // A few OEM firmwares refuse foreground-service starts in some states.
-        // The same job then runs on the app's own coroutine scope instead.
-        if (!VideoExportService.start(app, clips, token)) {
-            viewModelScope.launch {
-                android.util.Log.w("EBX-SAVE", "export service unavailable; using in-app export")
-                val result = VideoExportJob.run(app, clips) { saveProgress = it }
-                isSavingVideo = false
-                saveProgress = if (result.isSuccess) 1f else saveProgress
-                if (result.isSuccess) mediaRefreshToken++
-                statusMessage = if (result.isSuccess) {
-                    "Video saved to gallery" +
-                        (VideoExportJob.lastWarning?.let { " · $it" } ?: "")
-                } else {
-                    "Could not save the video: " +
-                        (result.exceptionOrNull()?.message?.take(100) ?: "unknown error")
-                }
-                unregisterExportReceiver()
-            }
+        if (!VideoExportService.start(app, request, token)) {
+            isSavingVideo = false
+            statusMessage = "Could not start the background export service"
         }
     }
 
-    /** Asks the :export process to stop; the broadcast works across processes. */
+    /** Asks the foreground service to stop the current export. */
     fun cancelVideoExport() {
         val app = getApplication<Application>()
         runCatching {
@@ -651,7 +644,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         isSavingVideo = false
         saveProgress = 0f
         statusMessage = "Export cancelled"
-        unregisterExportReceiver()
     }
 
     // ---------------------------------------------------------- video drafts
@@ -1640,7 +1632,6 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        unregisterExportReceiver()
         super.onCleared()
         repository.release()
         exportBitmap?.recycle()

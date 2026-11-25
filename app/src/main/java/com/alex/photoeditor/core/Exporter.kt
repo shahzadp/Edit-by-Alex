@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -11,6 +12,7 @@ import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 
 /** Output container formats supported by the exporter. */
@@ -103,6 +105,7 @@ class Exporter(private val context: Context) {
     /** Copies a finished video file into the device's Movies folder. */
     suspend fun saveVideoToGallery(file: File, displayName: String): Uri? =
         withContext(Dispatchers.IO) {
+            lastSaveInfo = ""
             val name = if (displayName.endsWith(".mp4", true)) displayName else "$displayName.mp4"
 
             // MediaStore is the only reliable way to make a file appear in the
@@ -151,15 +154,43 @@ class Exporter(private val context: Context) {
                 }.onFailure { android.util.Log.e("EBX-EXPORT", "fd write failed: ${it.message}") }
             }
 
-            if (!written) {
-                runCatching { context.contentResolver.delete(uri, null, null) }
-                android.util.Log.e("EBX-EXPORT", "no write strategy worked")
-                return@withContext null
+            // Verify the row actually holds bytes. Some providers accept the
+            // write but return an empty stream; that used to be reported as
+            // "saved" while no video appeared anywhere.
+            if (written) {
+                written = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { it.read() >= 0 } ?: false
+                }.getOrDefault(false)
             }
 
-            // MediaStore updates its SIZE column asynchronously, so reading it
-            // immediately returns 0 even when the bytes are written. Do not
-            // treat that as failure or delete a perfectly good row.
+            if (!written) {
+                runCatching { context.contentResolver.delete(uri, null, null) }
+                // The app already holds MANAGE_EXTERNAL_STORAGE, so a direct
+                // file in Movies is the dependable last resort.
+                val direct = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    name
+                )
+                val directOk = runCatching {
+                    direct.parentFile?.mkdirs()
+                    FileInputStream(file).use { input ->
+                        FileOutputStream(direct).use { output -> input.copyTo(output, DEFAULT_BUFFER_SIZE) }
+                    }
+                    direct.length() > 0L
+                }.getOrDefault(false)
+                if (!directOk) {
+                    android.util.Log.e("EBX-EXPORT", "no write strategy worked")
+                    return@withContext null
+                }
+                MediaScannerConnection.scanFile(
+                    context, arrayOf(direct.absolutePath), arrayOf("video/mp4"), null
+                )
+                lastSaveInfo = "direct ${direct.length()}B"
+                android.util.Log.w("EBX-EXPORT", "direct save ${direct.absolutePath} len=${direct.length()}")
+                return@withContext Uri.fromFile(direct)
+            }
+
+            lastSaveInfo = "MediaStore ${file.length()}B"
             android.util.Log.w("EBX-EXPORT", "wrote uri=$uri sourceLen=${file.length()}")
             uri
         }
@@ -323,7 +354,11 @@ class Exporter(private val context: Context) {
         return "$cleaned.${settings.format.extension}"
     }
 
-    private companion object {
+    companion object {
+        /** Where the last video actually landed; surfaced in the save message. */
+        @Volatile
+        var lastSaveInfo: String = ""
+
         /**
          * Write buffer for encoding.
          *

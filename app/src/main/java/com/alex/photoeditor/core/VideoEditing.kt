@@ -29,7 +29,9 @@ data class TimelineClip(
     val sourcePath: String,
     val kind: TimelineClipKind = TimelineClipKind.VIDEO,
     val startUs: Long,
-    val endUs: Long
+    val endUs: Long,
+    /** Video clips only: leaves this clip's own sound out of preview and export. */
+    val muted: Boolean = false
 ) {
     val durationUs: Long get() = (endUs - startUs).coerceAtLeast(0L)
 }
@@ -42,6 +44,13 @@ data class VideoDraft(
     val videoClips: List<TimelineClip> = emptyList(),
     val audioClips: List<TimelineClip> = emptyList(),
     val modifiedAt: Long = System.currentTimeMillis()
+)
+
+/** Everything the export process needs; crossed between processes as JSON. */
+@Serializable
+data class VideoExportRequest(
+    val videoClips: List<TimelineClip> = emptyList(),
+    val audioClips: List<TimelineClip> = emptyList()
 )
 
 /**
