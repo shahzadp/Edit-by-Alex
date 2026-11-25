@@ -31,9 +31,18 @@ data class TimelineClip(
     val startUs: Long,
     val endUs: Long,
     /** Video clips only: leaves this clip's own sound out of preview and export. */
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    /**
+     * Where this clip begins on the timeline, in microseconds. Older drafts
+     * were saved before this field existed; -1 means "not positioned yet" and
+     * is filled in sequentially when the draft loads.
+     */
+    val timelineStartUs: Long = -1L
 ) {
     val durationUs: Long get() = (endUs - startUs).coerceAtLeast(0L)
+
+    /** Timeline start, falling back to zero for a not-yet-positioned clip. */
+    val effectiveTimelineStartUs: Long get() = timelineStartUs.coerceAtLeast(0L)
 }
 
 /** A saved, still-editable video draft. */

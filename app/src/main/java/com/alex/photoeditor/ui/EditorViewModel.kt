@@ -270,7 +270,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         /** Where this clip starts in [path], in microseconds. */
         val startUs: Long,
         val durationUs: Long,
-        val muted: Boolean = false
+        val muted: Boolean = false,
+        /** Where this clip begins on the timeline, in microseconds. */
+        val timelineStartUs: Long = 0L
     )
 
     /**
@@ -343,12 +345,47 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         if (durationUs <= 0L) return
         val path = videoSourcePath ?: return
         videoDurationUs = durationUs
-        videoClips = listOf(TimelineClip(sourcePath = path, startUs = 0L, endUs = durationUs))
+        videoClips = listOf(
+            TimelineClip(
+                sourcePath = path,
+                startUs = 0L,
+                endUs = durationUs,
+                timelineStartUs = 0L
+            )
+        )
         videoPlayheadUs = 0L
         videoUndo.clear()
         videoRedo.clear()
         updateVideoHistoryFlags()
         rebuildPreview()
+    }
+
+    /**
+     * Lays clips end to end from zero. Timeline positions stay explicit so the
+     * UI can draw every clip at its own offset; keeping the sequence gapless
+     * means preview and export remain exactly one continuous stream.
+     */
+    private fun packVideoClips(clips: List<TimelineClip>): List<TimelineClip> {
+        var cursor = 0L
+        return clips.map { clip ->
+            val positioned = clip.copy(timelineStartUs = cursor)
+            cursor += clip.durationUs
+            positioned
+        }
+    }
+
+    /** Keeps soundtrack positions in range and fills legacy unset values. */
+    private fun normalizeAudioClips(clips: List<TimelineClip>): List<TimelineClip> {
+        var cursor = 0L
+        return clips.map { clip ->
+            val proposed = if (clip.timelineStartUs >= 0L) clip.timelineStartUs else cursor
+            val start = proposed.coerceIn(
+                0L,
+                (totalVideoDurationUs - clip.durationUs).coerceAtLeast(0L)
+            )
+            cursor = start + clip.durationUs
+            clip.copy(timelineStartUs = start)
+        }
     }
 
     /**
@@ -359,14 +396,26 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     private fun rebuildPreview(delayMs: Long = 0L) {
         val clips = videoClips
         if (clips.isEmpty()) return
-        videoPreviewSegments = clips.map {
-            VideoPreviewSegment(it.sourcePath, it.startUs, it.durationUs, it.muted)
+        val ordered = if (clips.all { it.timelineStartUs >= 0L }) {
+            clips.sortedBy { it.timelineStartUs }
+        } else clips
+        videoPreviewSegments = ordered.map {
+            VideoPreviewSegment(
+                path = it.sourcePath,
+                startUs = it.startUs,
+                durationUs = it.durationUs,
+                muted = it.muted,
+                timelineStartUs = it.effectiveTimelineStartUs
+            )
         }
         isPreparingPreview = false
     }
 
-    /** Total length of the timeline (clips laid end to end). */
-    val totalVideoDurationUs: Long get() = videoClips.sumOf { it.durationUs }
+    /** Total length of the timeline, honouring each clip's own position. */
+    val totalVideoDurationUs: Long get() =
+        videoClips.maxOfOrNull {
+            it.effectiveTimelineStartUs + it.durationUs
+        } ?: 0L
 
     fun setVideoPlayhead(us: Long) {
         videoPlayheadUs = us.coerceIn(0L, totalVideoDurationUs)
@@ -379,20 +428,19 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * source frame after clips are moved.
      */
     fun timelineToSource(timelineUs: Long): Pair<Int, Long> {
-        var cursor = 0L
         videoClips.forEachIndexed { index, clip ->
-            if (timelineUs < cursor + clip.durationUs || index == videoClips.lastIndex) {
-                val local = (timelineUs - cursor).coerceIn(0L, clip.durationUs)
+            val start = clip.effectiveTimelineStartUs
+            if (timelineUs < start + clip.durationUs || index == videoClips.lastIndex) {
+                val local = (timelineUs - start).coerceIn(0L, clip.durationUs)
                 return index to (clip.startUs + local).coerceIn(clip.startUs, clip.endUs)
             }
-            cursor += clip.durationUs
         }
         return 0 to 0L
     }
 
     /** Timeline position where a clip begins. */
     fun timelineOffsetOf(index: Int): Long =
-        videoClips.take(index.coerceIn(0, videoClips.size)).sumOf { it.durationUs }
+        videoClips.getOrNull(index)?.effectiveTimelineStartUs ?: 0L
 
     private fun snapshot() =
         VideoSnapshot(videoClips, audioClips, videoDurationUs, videoSourcePath)
@@ -406,8 +454,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun restoreVideoSnapshot(s: VideoSnapshot) {
-        videoClips = s.video
-        audioClips = s.audio
+        videoClips = packVideoClips(s.video)
+        audioClips = normalizeAudioClips(s.audio)
         videoSourcePath = s.sourcePath
         videoUri = s.sourcePath?.let { Uri.fromFile(File(it)) }
         videoDurationUs = videoClips.sumOf { it.durationUs }
@@ -427,19 +475,97 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val clip = videoClips.getOrNull(index) ?: return
         if (at - clip.startUs < MIN_CLIP_US || clip.endUs - at < MIN_CLIP_US) return
         pushVideoHistory()
-        videoClips = videoClips.toMutableList().also {
-            it[index] = clip.copy(endUs = at)
-            it.add(index + 1, clip.copy(startUs = at))
-        }
+        videoClips = packVideoClips(
+            videoClips.toMutableList().also {
+                it[index] = clip.copy(endUs = at)
+                it.add(index + 1, clip.copy(startUs = at, timelineStartUs = -1L))
+            }
+        )
         rebuildPreview(120L)
     }
 
-    fun moveVideoClip(from: Int, to: Int) {
-        if (from == to || from !in videoClips.indices || to !in videoClips.indices) return
+    /**
+     * Moves one clip to a new timeline position. Clips snap back into a
+     * gapless sequence: the drop point decides the new order, which keeps the
+     * preview and the export one continuous stream.
+     */
+    fun moveVideoClip(id: String, proposedStartUs: Long) {
+        val from = videoClips.indexOfFirst { it.id == id }
+        if (from < 0) return
+        val moving = videoClips[from]
+        val others = videoClips.filterNot { it.id == id }
+
+        // Insertion point: the last slot whose midpoint is before the drop.
+        var cursor = 0L
+        var insert = others.size
+        for ((i, clip) in others.withIndex()) {
+            if (proposedStartUs < cursor + clip.durationUs / 2) {
+                insert = i
+                break
+            }
+            cursor += clip.durationUs
+        }
+        if (insert == from) return
         pushVideoHistory()
+        val list = others.toMutableList()
+        list.add(insert, moving)
+        videoClips = packVideoClips(list)
+        videoPlayheadUs = videoPlayheadUs.coerceIn(0L, totalVideoDurationUs)
+        rebuildPreview(120L)
+    }
+
+    /**
+     * Trims a video clip's source window from either edge. Negative [deltaUs]
+     * extends the window back out, up to the source file's real length.
+     */
+    fun trimVideoClip(id: String, fromStart: Boolean, deltaUs: Long) {
+        if (deltaUs == 0L) return
+        val clip = videoClips.firstOrNull { it.id == id } ?: return
+        val available = VideoStore.durationUs(File(clip.sourcePath))
+            .takeIf { it > 0L } ?: clip.endUs
+        var start = clip.startUs
+        var end = clip.endUs
+        if (fromStart) {
+            start = (start + deltaUs).coerceIn(0L, end - MIN_CLIP_US)
+        } else {
+            end = (end + deltaUs).coerceIn(start + MIN_CLIP_US, available)
+        }
+        if (start == clip.startUs && end == clip.endUs) return
+        pushVideoHistory()
+        videoClips = packVideoClips(
+            videoClips.map {
+                if (it.id == id) it.copy(startUs = start, endUs = end) else it
+            }
+        )
+        videoPlayheadUs = videoPlayheadUs.coerceIn(0L, totalVideoDurationUs)
+        rebuildPreview(120L)
+    }
+
+    /** Removes a clip; the remaining clips close the gap. */
+    fun removeVideoClip(id: String) {
+        if (videoClips.size <= 1) {
+            statusMessage = "Keep at least one clip on the timeline"
+            return
+        }
+        if (videoClips.none { it.id == id }) return
+        pushVideoHistory()
+        videoClips = packVideoClips(videoClips.filterNot { it.id == id })
+        videoPlayheadUs = videoPlayheadUs.coerceIn(0L, totalVideoDurationUs)
+        rebuildPreview(120L)
+    }
+
+    /** Copies a clip in place so the same shot can be reused quickly. */
+    fun duplicateVideoClip(id: String) {
+        val index = videoClips.indexOfFirst { it.id == id }
+        if (index < 0) return
+        pushVideoHistory()
+        val copy = videoClips[index].copy(
+            id = java.util.UUID.randomUUID().toString(),
+            timelineStartUs = -1L
+        )
         val list = videoClips.toMutableList()
-        list.add(to, list.removeAt(from))
-        videoClips = list
+        list.add(index + 1, copy)
+        videoClips = packVideoClips(list)
         rebuildPreview(120L)
     }
 
@@ -453,8 +579,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             pushVideoHistory()
-            videoClips = videoClips + TimelineClip(
-                sourcePath = file.absolutePath, startUs = 0L, endUs = length
+            videoClips = packVideoClips(
+                videoClips + TimelineClip(
+                    sourcePath = file.absolutePath,
+                    startUs = 0L,
+                    endUs = length,
+                    timelineStartUs = -1L
+                )
             )
             videoDurationUs = videoClips.sumOf { it.durationUs }
             rebuildPreview()
@@ -479,8 +610,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 sourcePath = file.absolutePath,
                 kind = TimelineClipKind.AUDIO,
                 startUs = 0L,
-                endUs = window.coerceAtLeast(MIN_CLIP_US * 2)
+                endUs = window.coerceAtLeast(MIN_CLIP_US * 2),
+                timelineStartUs = 0L
             )
+            // The video clips just became muted, so the preview segments must
+            // pick that up immediately.
+            rebuildPreview()
             statusMessage = if (window > videoDurationUs) {
                 "Audio added — trim it to the video length if needed"
             } else {
@@ -517,6 +652,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         pushVideoHistory()
         audioClips = audioClips.map {
             if (it.id == id) it.copy(startUs = start, endUs = end) else it
+        }
+    }
+
+    /** Moves an added soundtrack along the timeline, independently of video. */
+    fun moveAudioClip(id: String, proposedStartUs: Long) {
+        val clip = audioClips.firstOrNull { it.id == id } ?: return
+        val maxStart = (totalVideoDurationUs - clip.durationUs).coerceAtLeast(0L)
+        val start = proposedStartUs.coerceIn(0L, maxStart)
+        if (start == clip.effectiveTimelineStartUs) return
+        pushVideoHistory()
+        audioClips = audioClips.map {
+            if (it.id == id) it.copy(timelineStartUs = start) else it
         }
     }
 
@@ -560,7 +707,12 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 val duration = VideoStore.durationUs(file)
                 videoDurationUs = duration
                 videoClips = listOf(
-                    TimelineClip(sourcePath = file.absolutePath, startUs = 0L, endUs = duration)
+                    TimelineClip(
+                        sourcePath = file.absolutePath,
+                        startUs = 0L,
+                        endUs = duration,
+                        timelineStartUs = 0L
+                    )
                 )
                 audioClips = emptyList()
                 videoPlayheadUs = 0L
@@ -780,8 +932,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             }
             videoSourcePath = path
             videoUri = Uri.fromFile(File(path))
-            videoClips = draft.videoClips
-            audioClips = draft.audioClips
+            videoClips = packVideoClips(draft.videoClips)
+            audioClips = normalizeAudioClips(draft.audioClips)
             videoDurationUs = draft.videoClips.sumOf { it.durationUs }
             videoPlayheadUs = 0L
             videoUndo.clear()

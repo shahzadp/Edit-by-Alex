@@ -44,11 +44,25 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.AcUnit
+import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CompareArrows
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Gradient
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Pause
@@ -90,6 +104,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.ui.EditorViewModel
 import com.alex.photoeditor.ui.components.NamedActionIconButton
@@ -131,6 +148,13 @@ fun VideoEditorScreen(
     var videoAspect by remember { mutableStateOf(16f / 9f) }
     var saveMenuOpen by remember { mutableStateOf(false) }
     var showBatteryPrompt by remember { mutableStateOf(false) }
+    // Tapping a clip opens its own tool bar under the timeline.
+    var selectedClipId by remember { mutableStateOf<String?>(null) }
+    var clipActionHint by remember { mutableStateOf<String?>(null) }
+
+    fun comingNext(feature: String): () -> Unit = {
+        clipActionHint = "$feature editing is coming in the next update."
+    }
 
     // Upgrades skipped onboarding, so ask for notifications once at the first
     // save. The export starts either way; a denied notification is not fatal.
@@ -196,8 +220,7 @@ fun VideoEditorScreen(
     var loadedSegmentPath by remember { mutableStateOf<String?>(null) }
 
     fun segmentOffset(index: Int): Long =
-        vm.videoPreviewSegments.take(index.coerceIn(0, vm.videoPreviewSegments.size))
-            .sumOf { it.durationUs }
+        vm.videoPreviewSegments.getOrNull(index)?.timelineStartUs ?: 0L
 
     // One player is reused for each segment in turn: reset, set the next
     // source, prepare, then continue. Each segment is a valid single-format
@@ -302,16 +325,22 @@ fun VideoEditorScreen(
         val a = audioPlayer ?: return
         val clip = vm.audioClips.firstOrNull() ?: return
         if (!audioReady) return
+        val offsetUs = vm.videoPlayheadUs - clip.effectiveTimelineStartUs
         if (play) {
+            // Before the soundtrack's own position, or after its end, it stays
+            // silent instead of starting early and drifting.
+            if (offsetUs < 0L || offsetUs >= clip.durationUs) {
+                runCatching { if (a.isPlaying) a.pause() }
+                return
+            }
             if (seek || !a.isPlaying) {
-                val posMs = (vm.videoPlayheadUs / 1000L - clip.startUs / 1000L)
-                    .coerceIn(0L, (clip.durationUs / 1000L).coerceAtLeast(0L))
+                val fileUs = (clip.startUs + offsetUs).coerceAtLeast(0L)
                 runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        a.seekTo(posMs, MediaPlayer.SEEK_CLOSEST)
+                        a.seekTo(fileUs / 1000L, MediaPlayer.SEEK_CLOSEST)
                     } else {
                         @Suppress("DEPRECATION")
-                        a.seekTo(posMs.toInt())
+                        a.seekTo((fileUs / 1000L).toInt())
                     }
                 }
             }
@@ -351,16 +380,19 @@ fun VideoEditorScreen(
     fun seekTimeline(timelineUs: Long) {
         val segments = vm.videoPreviewSegments
         if (segments.isEmpty()) return
-        var cursor = 0L
-        var index = 0
+        // Use each segment's own timeline position, not cumulative durations,
+        // so seeking matches exactly what the strip draws.
+        var index = segments.lastIndex
         for (i in segments.indices) {
-            if (timelineUs < cursor + segments[i].durationUs || i == segments.lastIndex) {
+            val s = segments[i]
+            if (timelineUs < s.timelineStartUs + s.durationUs) {
                 index = i
                 break
             }
-            cursor += segments[i].durationUs
         }
-        val local = (timelineUs - cursor).coerceIn(0L, segments[index].durationUs)
+        val segment = segments[index]
+        val local = (timelineUs - segment.timelineStartUs)
+            .coerceIn(0L, segment.durationUs)
         if (index != activeSegment) {
             openSegment(index, local, isPlaying)
         } else {
@@ -392,21 +424,41 @@ fun VideoEditorScreen(
         }
     }
 
+    // Returning from the background can leave MediaPlayer paused with stale
+    // Compose state. Stop playback while away and restore the exact frame on
+    // return, so the timeline and preview never disagree.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    isPlaying = false
+                    runCatching { player?.pause() }
+                    syncAddedAudio(play = false)
+                }
+                Lifecycle.Event.ON_RESUME -> seekTimeline(vm.videoPlayheadUs)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
     // When segments change, map the playhead to the new layout and only open
     // a different source if it actually changed. Same source: keep playing.
     LaunchedEffect(vm.videoPreviewSegments) {
         val segments = vm.videoPreviewSegments
         if (segments.isEmpty()) return@LaunchedEffect
-        var cursor = 0L
-        var index = 0
+        var index = segments.lastIndex
         for (i in segments.indices) {
-            if (vm.videoPlayheadUs < cursor + segments[i].durationUs || i == segments.lastIndex) {
+            val s = segments[i]
+            if (vm.videoPlayheadUs < s.timelineStartUs + s.durationUs) {
                 index = i
                 break
             }
-            cursor += segments[i].durationUs
         }
-        val local = (vm.videoPlayheadUs - cursor).coerceIn(0L, segments[index].durationUs)
+        val local = (vm.videoPlayheadUs - segments[index].timelineStartUs)
+            .coerceIn(0L, segments[index].durationUs)
         if (segments[index].path != loadedSegmentPath || activeSegment != index) {
             openSegment(index, local, isPlaying)
         }
@@ -432,6 +484,7 @@ fun VideoEditorScreen(
                 } else {
                     player?.pause()
                     isPlaying = false
+                    syncAddedAudio(play = false)
                 }
                 delay(33)
                 continue
@@ -439,6 +492,27 @@ fun VideoEditorScreen(
 
             positionUs = segmentOffset(activeSegment) + local
             vm.setVideoPlayhead(positionUs)
+
+            // If a clip is selected, keep the action bar on the clip that is
+            // actually playing instead of letting it fall behind.
+            if (selectedClipId != null) {
+                val (index, _) = vm.timelineToSource(positionUs)
+                vm.videoClips.getOrNull(index)?.id?.let { selectedClipId = it }
+            }
+
+            // Start the soundtrack when playback reaches its own position,
+            // and stop it when the playhead leaves the window.
+            val audioClip = vm.audioClips.firstOrNull()
+            if (audioClip != null) {
+                val offset = vm.videoPlayheadUs - audioClip.effectiveTimelineStartUs
+                val inside = offset >= 0L && offset < audioClip.durationUs
+                val playingAudio = audioPlayer?.isPlaying == true
+                if (inside && !playingAudio) {
+                    syncAddedAudio(play = true, seek = true)
+                } else if (!inside && playingAudio) {
+                    syncAddedAudio(play = false)
+                }
+            }
             delay(33)
         }
     }
@@ -692,404 +766,149 @@ fun VideoEditorScreen(
             }
         }
 
-        // --- transport ruler. Both this and the strips below use the SAME
-        // 26 dp gutter and the same width, and both draw the playhead as
-        // `width * fraction`, so they cannot drift apart anywhere.
-        BoxWithConstraints(
-            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 2.dp)
-        ) {
-            val trackWidth = maxWidth - 26.dp
-            Column {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    Spacer(Modifier.width(26.dp))
-                    Text(formatTime(vm.videoPlayheadUs), style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.weight(1f))
-                    Text(formatTime(vm.totalVideoDurationUs), style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Spacer(Modifier.width(26.dp))
-                    TimelineRuler(
-                        width = trackWidth,
-                        playheadUs = vm.videoPlayheadUs,
-                        totalUs = vm.totalVideoDurationUs,
-                        onScrub = { us ->
-                            scrubbing = true
-                            vm.setVideoPlayhead(us)
-                        },
-                        onScrubEnd = {
-                            seekTimeline(vm.videoPlayheadUs)
-                            scrubbing = false
-                        }
-                    )
-                }
-            }
-        }
-
-        // --- compact timeline: labels in a narrow gutter, tracks beside them
+        // --- extended, scrollable timeline. Each clip is drawn at its own
+        // position and width, so moving one does not squash the others.
         Column(
             modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                // Same gutter and width as the ruler above.
-                val trackWidth = maxWidth - 26.dp
-                // BoxWithConstraints is a Box scope: without this Column the
-                // two tracks stack on top of each other and A1 paints over V1.
-                Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("V1", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(26.dp))
-                    Filmstrip(
-                        clips = vm.videoClips,
-                        playheadUs = vm.videoPlayheadUs,
-                        totalUs = vm.totalVideoDurationUs,
-                        width = trackWidth,
-                        onSelect = { index -> vm.setVideoPlayhead(vm.timelineOffsetOf(index)) },
-                        onMove = { from, to -> vm.moveVideoClip(from, to) },
-                        onToggleMute = { id -> vm.toggleVideoClipMute(id) }
-                    )
-                }
-                Spacer(Modifier.height(3.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("A1", style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.width(26.dp))
-                    AudioTrack(
-                        clips = vm.audioClips,
-                        totalUs = vm.totalVideoDurationUs,
-                        width = trackWidth,
-                        onTrim = { id, fromStart, delta -> vm.trimAudioClip(id, fromStart, delta) }
-                    )
-                }
-                val longAudio = vm.audioClips.firstOrNull {
-                    it.durationUs > vm.totalVideoDurationUs + 50_000L
-                }
-                if (longAudio != null) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 2.dp)
-                    ) {
-                        Spacer(Modifier.width(26.dp))
-                        Text(
-                            "Audio is longer than the video",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = {
-                            vm.trimAudioClip(longAudio.id, fromStart = true)
-                        }) { Text("◀ Trim start") }
-                        TextButton(onClick = {
-                            vm.trimAudioClip(longAudio.id, fromStart = false)
-                        }) { Text("Trim end ▶") }
+            val selectedVideoClip = vm.videoClips.firstOrNull { it.id == selectedClipId }
+            val selectedAudioClip = vm.audioClips.firstOrNull { it.id == selectedClipId }
+
+            ExtendedTimeline(
+                videoClips = vm.videoClips,
+                audioClips = vm.audioClips,
+                playheadUs = vm.videoPlayheadUs,
+                totalUs = vm.totalVideoDurationUs,
+                isPlaying = isPlaying,
+                selectedClipId = selectedClipId,
+                onSelectVideo = { clip, atUs ->
+                    clipActionHint = null
+                    selectedClipId = clip.id
+                    // Selecting a clip moves the playhead to the exact frame
+                    // the user tapped, so the action bar matches the preview.
+                    if (isPlaying) {
+                        player?.pause()
+                        isPlaying = false
+                        syncAddedAudio(play = false)
                     }
-                }
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            // Three compact icon actions and one wide, clearly labelled button.
-            // Four equal text buttons were unreadable on narrow screens.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                NamedActionIconButton(
-                    name = "Cut at playhead",
-                    icon = Icons.Filled.ContentCut,
-                    onClick = { vm.cutVideoAtPlayhead() },
-                    enabled = vm.videoClips.isNotEmpty(),
-                    size = 40.dp,
-                    contentDescription = "Cut at playhead"
-                )
-                NamedActionIconButton(
-                    name = "Add video clip",
-                    icon = Icons.Filled.VideoFile,
-                    onClick = onPickVideo,
-                    size = 40.dp,
-                    contentDescription = "Add video clip"
-                )
-                NamedActionIconButton(
-                    name = "Add audio clip",
-                    icon = Icons.Filled.AudioFile,
-                    onClick = onPickAudio,
-                    size = 40.dp,
-                    contentDescription = "Add audio clip"
-                )
-                NamedActionIconButton(
-                    name = "Stitch clips",
-                    icon = Icons.Filled.Link,
-                    onClick = vm::stitchVideoClips,
-                    enabled = vm.videoClips.size > 1 && !vm.isStitching,
-                    size = 40.dp,
-                    tint = MaterialTheme.colorScheme.primary,
-                    contentDescription = "Stitch clips"
-                )
-                if (vm.isStitching) {
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp
-                    )
-                }
-            }
-        }
-    }
-}
-
-/**
- * Scrub bar drawn with our own geometry so it is pixel-identical to the
- * filmstrip below it. No platform slider insets to guess at.
- */
-@Composable
-private fun TimelineRuler(
-    width: androidx.compose.ui.unit.Dp,
-    playheadUs: Long,
-    totalUs: Long,
-    onScrub: (Long) -> Unit,
-    onScrubEnd: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .width(width)
-            .height(18.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-            .pointerInput(totalUs) {
-                detectTapGestures { pos ->
-                    onScrub(((pos.x / size.width).coerceIn(0f, 1f) * totalUs).toLong())
-                    onScrubEnd()
-                }
-            }
-            .pointerInput(totalUs) {
-                detectHorizontalDragGestures(
-                    onDragEnd = { onScrubEnd() },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        onScrub(((change.position.x / size.width).coerceIn(0f, 1f) * totalUs).toLong())
+                    vm.setVideoPlayhead(atUs.coerceIn(
+                        clip.effectiveTimelineStartUs,
+                        clip.effectiveTimelineStartUs + clip.durationUs
+                    ))
+                    seekTimeline(vm.videoPlayheadUs)
+                    scrubbing = false
+                },
+                onSelectAudio = { clip, _ ->
+                    clipActionHint = null
+                    selectedClipId = clip.id
+                },
+                onScrub = { us ->
+                    // Scrolling the timeline is scrubbing: stop playback and
+                    // leave it stopped until the user presses play again.
+                    if (isPlaying) {
+                        player?.pause()
+                        isPlaying = false
+                        syncAddedAudio(play = false)
                     }
-                )
-            }
-    ) {
-        if (totalUs > 0) {
-            Box(
-                modifier = Modifier
-                    .offset(x = width * (playheadUs.coerceIn(0, totalUs).toFloat() / totalUs))
-                    .width(2.dp)
-                    .fillMaxHeight()
-                    .background(MaterialTheme.colorScheme.primary)
+                    scrubbing = true
+                    vm.setVideoPlayhead(us)
+                },
+                onScrubEnd = {
+                    seekTimeline(vm.videoPlayheadUs)
+                    scrubbing = false
+                },
+                onMoveVideo = { id, start -> vm.moveVideoClip(id, start) },
+                onTrimVideo = { id, fromStart, delta ->
+                    vm.trimVideoClip(id, fromStart, delta)
+                },
+                onMoveAudio = { id, start -> vm.moveAudioClip(id, start) },
+                onTrimAudio = { id, fromStart, delta ->
+                    vm.trimAudioClip(id, fromStart, delta)
+                },
+                onAddVideo = onPickVideo,
+                onAddAudio = onPickAudio,
+                onStitch = vm::stitchVideoClips,
+                canStitch = vm.videoClips.size > 1,
+                isStitching = vm.isStitching
             )
-        }
-    }
-}
 
-@Composable
-private fun TrackLabel(text: String) {
-    Text(text, style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant)
-}
-
-@Composable
-private fun Filmstrip(
-    clips: List<TimelineClip>,
-    playheadUs: Long,
-    totalUs: Long,
-    width: androidx.compose.ui.unit.Dp,
-    onSelect: (Int) -> Unit,
-    onMove: (Int, Int) -> Unit,
-    onToggleMute: (String) -> Unit
-) {
-    // Average cell width in pixels, so a drag of one cell always means one
-    // position — regardless of how wide this particular clip is.
-    val density = LocalDensity.current
-    val stripCellPx = with(density) { (width / clips.size.coerceAtLeast(1)).toPx() }
-
-    // Use the same measured width the playhead maths uses.
-    Box(modifier = Modifier.width(width).height(44.dp).clip(RoundedCornerShape(6.dp))) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            clips.forEachIndexed { index, clip ->
-                key(clip.id) {
-                    val frame by produceState<Bitmap?>(initialValue = null, clip.id, clip.startUs, clip.endUs) {
-                        value = withContext(Dispatchers.IO) { frameAt(clip) }
-                    }
-                    var dragX by remember { mutableFloatStateOf(0f) }
-                    Box(
-                        modifier = Modifier
-                            .weight(clip.durationUs.coerceAtLeast(1L).toFloat())
-                            .height(44.dp)
-                            .offset(x = dragX.dp)
-                            .border(1.dp, MaterialTheme.colorScheme.surface)
-                            .pointerInput(clip.id) {
-                                detectDragGestures(
-                                    onDragEnd = {
-                                        val shift = (dragX / stripCellPx).roundToInt()
-                                        dragX = 0f
-                                        if (shift != 0) onMove(index, index + shift)
-                                    },
-                                    onDrag = { change, amount -> dragX += amount.x; change.consume() }
-                                )
+            if (selectedVideoClip != null) {
+                ClipActionBar(
+                    title = "Video clip ${vm.videoClips.indexOf(selectedVideoClip) + 1} of ${vm.videoClips.size}",
+                    hint = clipActionHint,
+                    onDone = { selectedClipId = null; clipActionHint = null },
+                    actions = listOf(
+                        ClipAction(
+                            "Split", Icons.Filled.ContentCut,
+                            onClick = { vm.cutVideoAtPlayhead() }
+                        ),
+                        ClipAction(
+                            "Trim", Icons.Filled.Crop,
+                            onClick = {
+                                clipActionHint = "Drag the clip's right edge to trim it."
                             }
-                            .clickable { onSelect(index) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (frame != null) {
-                            Image(frame!!.asImageBitmap(), null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize())
-                        } else {
-                            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest))
-                        }
-                        Text(
-                            formatTime(clip.durationUs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            modifier = Modifier
-                                .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 3.dp)
+                        ),
+                        ClipAction(
+                            if (selectedVideoClip.muted) "Unmute" else "Mute",
+                            if (selectedVideoClip.muted) Icons.Filled.VolumeOff
+                            else Icons.Filled.VolumeUp,
+                            onClick = { vm.toggleVideoClipMute(selectedVideoClip.id) }
+                        ),
+                        ClipAction(
+                            "Duplicate", Icons.Filled.ContentCopy,
+                            onClick = { vm.duplicateVideoClip(selectedVideoClip.id) }
+                        ),
+                        ClipAction("Speed", Icons.Filled.Speed, comingNext("Speed"), ready = false),
+                        ClipAction("Volume", Icons.Filled.VolumeUp, comingNext("Volume"), ready = false),
+                        ClipAction("Fade", Icons.Filled.Gradient, comingNext("Fade"), ready = false),
+                        ClipAction("Filters", Icons.Filled.AutoAwesome, comingNext("Filters"), ready = false),
+                        ClipAction("Adjust", Icons.Filled.Tune, comingNext("Adjust"), ready = false),
+                        ClipAction("Mask", Icons.Filled.Visibility, comingNext("Mask"), ready = false),
+                        ClipAction("Reverse", Icons.Filled.SwapHoriz, comingNext("Reverse"), ready = false),
+                        ClipAction("Mirror", Icons.Filled.CompareArrows, comingNext("Mirror"), ready = false),
+                        ClipAction("Freeze", Icons.Filled.AcUnit, comingNext("Freeze frame"), ready = false),
+                        ClipAction("Extract audio", Icons.Filled.Audiotrack,
+                            comingNext("Audio extraction"), ready = false),
+                        ClipAction(
+                            "Delete", Icons.Filled.Delete,
+                            onClick = {
+                                selectedClipId = null
+                                vm.removeVideoClip(selectedVideoClip.id)
+                            },
+                            danger = true
                         )
-                        // Per-clip mute lives at the top-right corner so it
-                        // only affects this clip, never added audio.
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(20.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (clip.muted) Color.Black.copy(alpha = 0.8f)
-                                    else Color.Transparent
-                                )
-                                .clickable { onToggleMute(clip.id) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = if (clip.muted) {
-                                    Icons.Filled.VolumeOff
-                                } else {
-                                    Icons.Filled.VolumeUp
-                                },
-                                contentDescription = if (clip.muted) {
-                                    "Unmute this clip"
-                                } else {
-                                    "Mute this clip"
-                                },
-                                tint = if (clip.muted) {
-                                    MaterialTheme.colorScheme.error
-                                } else {
-                                    Color.White
-                                },
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
+                    )
+                )
+            } else if (selectedAudioClip != null) {
+                ClipActionBar(
+                    title = "Audio clip",
+                    hint = clipActionHint,
+                    onDone = { selectedClipId = null; clipActionHint = null },
+                    actions = listOf(
+                        ClipAction(
+                            "Trim", Icons.Filled.ContentCut,
+                            onClick = {
+                                clipActionHint = "Drag either edge of the audio strip to trim it."
+                            }
+                        ),
+                        ClipAction("Volume", Icons.Filled.VolumeUp, comingNext("Volume"), ready = false),
+                        ClipAction("Fade", Icons.Filled.Gradient, comingNext("Fade"), ready = false),
+                        ClipAction("Beats", Icons.Filled.GraphicEq, comingNext("Beats"), ready = false),
+                        ClipAction("Ducking", Icons.Filled.VolumeDown, comingNext("Ducking"), ready = false),
+                        ClipAction(
+                            "Delete", Icons.Filled.Delete,
+                            onClick = {
+                                selectedClipId = null
+                                vm.removeAudioClip(selectedAudioClip.id)
+                            },
+                            danger = true
+                        )
+                    )
+                )
             }
-        }
-        // Playhead across the track.
-        if (totalUs > 0) {
-            val fraction = (playheadUs.coerceIn(0, totalUs).toFloat() / totalUs)
-            Box(
-                modifier = Modifier
-                    .offset(x = width * fraction)
-                    .width(2.dp)
-                    .height(44.dp)
-                    .background(MaterialTheme.colorScheme.primary)
-            )
+
+            // Cut moved into the selected clip's action bar; the add/stitch
+            // tools moved up into the timeline header.
         }
     }
-}
-
-@Composable
-private fun AudioTrack(
-    clips: List<TimelineClip>,
-    totalUs: Long,
-    width: androidx.compose.ui.unit.Dp,
-    onTrim: (String, Boolean, Long) -> Unit
-) {
-    val density = LocalDensity.current
-    val trackPx = with(density) { width.toPx() }.coerceAtLeast(1f)
-    Box(
-        modifier = Modifier.width(width).height(28.dp).clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-    ) {
-        if (clips.isEmpty()) {
-            Text("No audio", style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.Center))
-        } else {
-            Row(modifier = Modifier.fillMaxSize()) {
-                clips.forEach { clip ->
-                    var startDrag by remember { mutableFloatStateOf(0f) }
-                    var endDrag by remember { mutableFloatStateOf(0f) }
-                    Box(
-                        modifier = Modifier.weight(clip.durationUs.coerceAtLeast(1L).toFloat())
-                            .fillMaxSize()
-                            .background(MaterialTheme.colorScheme.tertiaryContainer),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Filled.AudioFile, null,
-                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.size(16.dp))
-
-                        // Dragging either edge resizes the audio window.
-                        Box(
-                            modifier = Modifier.align(Alignment.CenterStart)
-                                .width(24.dp).fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                                .pointerInput(clip.id) {
-                                    detectDragGestures(
-                                        onDragEnd = {
-                                            val us = (startDrag / trackPx * totalUs).toLong()
-                                            if (us != 0L) onTrim(clip.id, true, us)
-                                            startDrag = 0f
-                                        },
-                                        onDrag = { change, amount ->
-                                            startDrag += amount.x
-                                            change.consume()
-                                        }
-                                    )
-                                }
-                        )
-                        Box(
-                            modifier = Modifier.align(Alignment.CenterEnd)
-                                .width(24.dp).fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                                .pointerInput(clip.id) {
-                                    detectDragGestures(
-                                        onDragEnd = {
-                                            val us = (endDrag / trackPx * totalUs).toLong()
-                                            if (us != 0L) onTrim(clip.id, false, us)
-                                            endDrag = 0f
-                                        },
-                                        onDrag = { change, amount ->
-                                            endDrag += amount.x
-                                            change.consume()
-                                        }
-                                    )
-                                }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun frameAt(clip: TimelineClip): Bitmap? {
-    val retriever = MediaMetadataRetriever()
-    return try {
-        retriever.setDataSource(clip.sourcePath)
-        val at = clip.startUs + clip.durationUs / 2
-        retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-    } catch (_: Throwable) {
-        null
-    } finally {
-        retriever.release()
-    }
-}
-
-private fun formatTime(us: Long): String {
-    val total = (us.coerceAtLeast(0) / 1_000_000L).toInt()
-    return "%d:%02d".format(total / 60, total % 60)
 }

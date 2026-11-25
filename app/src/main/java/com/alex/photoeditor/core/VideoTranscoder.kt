@@ -96,7 +96,13 @@ object VideoTranscoder {
         onProgress: (Float) -> Unit,
         replacementAudio: List<TimelineClip>
     ): File {
-        val active = clips.filter { it.durationUs > 0L }
+        val active = clips.filter { it.durationUs > 0L }.let { list ->
+            // Clips are exported in timeline order, not list order, so a moved
+            // clip can never be rendered out of sequence.
+            if (list.all { it.timelineStartUs >= 0L }) {
+                list.sortedBy { it.timelineStartUs }
+            } else list
+        }
         if (active.isEmpty()) throw IllegalStateException("The timeline is empty")
 
         val probes = active.associate { it.sourcePath to probe(context, it.sourcePath) }
@@ -934,9 +940,37 @@ object VideoTranscoder {
                 encodedPackets++
                 samples.add(AudioSample(bytes, pts))
             }
+
+            /** Fills a gap with encoded silence so later audio keeps its place. */
+            fun encodeSilence(durationUs: Long, atUs: Long) {
+                val frames = (durationUs / 1_000_000.0 * AudioMixdown.SAMPLE_RATE)
+                    .toLong().coerceAtLeast(0L)
+                var done = 0L
+                while (done < frames) {
+                    val take = min(4_800L, frames - done).toInt()
+                    val pcm = ShortArray(take * AudioMixdown.CHANNELS)
+                    encoder.encode(
+                        pcm,
+                        atUs + done * 1_000_000L / AudioMixdown.SAMPLE_RATE
+                    ) { buffer, info -> collect(buffer, info) }
+                    done += take
+                }
+            }
             for ((index, clip) in clips.withIndex()) {
+                // A soundtrack keeps its own timeline position. Anything before
+                // it is padded with silence instead of being pulled to zero.
+                val placedStart = if (skipMuted) {
+                    offsetUs
+                } else {
+                    clip.timelineStartUs.takeIf { it >= 0L } ?: offsetUs
+                }
+                if (placedStart > offsetUs) {
+                    encodeSilence(placedStart - offsetUs, offsetUs)
+                    offsetUs = placedStart
+                }
                 if (skipMuted && clip.muted) {
                     // Keep the gap in the timeline, just leave it silent.
+                    encodeSilence(clip.durationUs, offsetUs)
                     offsetUs += clip.durationUs
                     continue
                 }
