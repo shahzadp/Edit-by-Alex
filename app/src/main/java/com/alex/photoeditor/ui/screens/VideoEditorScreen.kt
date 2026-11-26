@@ -108,6 +108,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.alex.photoeditor.core.ScrubCopy
 import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.ui.EditorViewModel
 import com.alex.photoeditor.ui.components.NamedActionIconButton
@@ -118,13 +119,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 private data class ScrubRenderRequest(
     val path: String,
     val sourceUs: Long,
     val minUs: Long,
-    val maxUs: Long
+    val maxUs: Long,
+    val exact: Boolean = false,
+    val seq: Long = 0L
 )
 
 /** Small, rotating distractions for the wait while a frame-exact export runs. */
@@ -158,9 +162,9 @@ fun VideoEditorScreen(
     var positionUs by remember { mutableStateOf(0L) }
     var scrubbing by remember { mutableStateOf(false) }
     var lastScrubSeekMs by remember { mutableStateOf(0L) }
-    var lastRenderedScrubUs by remember { mutableStateOf(-1L) }
-    // Deterministic full-resolution scrub frames: one decoded bitmap at the
-    // exact clamped source time, with a small warm cache.
+    // CapCraft-style scrub copies: small all-keyframe JPEG sets written once
+    // at open; dragging reads one file per instant.
+    var scrubCopies by remember { mutableStateOf<List<ScrubCopy?>>(emptyList()) }
     var scrubFrame by remember { mutableStateOf<Bitmap?>(null) }
     val scrubFrameCache = remember { android.util.LruCache<String, Bitmap>(12) }
     var scrubSegmentIndex by remember { mutableStateOf(0) }
@@ -170,6 +174,12 @@ fun VideoEditorScreen(
         Executors.newSingleThreadExecutor().asCoroutineDispatcher()
     }
     val renderRequests = remember { Channel<ScrubRenderRequest>(Channel.CONFLATED) }
+    val renderSeq = remember { AtomicLong(0L) }
+
+    fun postRender(request: ScrubRenderRequest) {
+        val tagged = request.copy(seq = renderSeq.incrementAndGet())
+        renderRequests.trySend(tagged)
+    }
     var videoAspect by remember { mutableStateOf(16f / 9f) }
     var saveMenuOpen by remember { mutableStateOf(false) }
     var showBatteryPrompt by remember { mutableStateOf(false) }
@@ -443,49 +453,78 @@ fun VideoEditorScreen(
     fun decodeFrame(request: ScrubRenderRequest): Bitmap? {
         val key = frameKey(request)
         scrubFrameCache.get(key)?.let { return it }
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(request.path)
-            val at = request.sourceUs.coerceIn(request.minUs, request.maxUs - 1L)
-            val bitmap = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            if (bitmap != null) scrubFrameCache.put(key, bitmap)
-            bitmap
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { retriever.release() }
+        val at = request.sourceUs.coerceIn(request.minUs, request.maxUs - 1L)
+        val copy = if (request.exact) null else scrubCopies.getOrNull(scrubSegmentIndex)
+        var bitmap = copy?.frameAt(at)
+        // If the scrub copy isn't ready (or the playhead is at rest), decode
+        // the original file directly. Never leave the preview black.
+        if (bitmap == null) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(request.path)
+                bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val index = (at / 1_000_000f * 30f).roundToInt()
+                    runCatching { retriever.getFrameAtIndex(index) }.getOrNull()
+                        ?: retriever.getFrameAtTime(
+                            at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                        )
+                } else {
+                    retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }
+            } catch (_: Throwable) {
+                bitmap = null
+            } finally {
+                runCatching { retriever.release() }
+            }
         }
+        if (bitmap != null) scrubFrameCache.put(key, bitmap)
+        return bitmap
     }
 
     LaunchedEffect(Unit) {
         for (request in renderRequests) {
-            val bitmap = withContext(decoderDispatcher) { decodeFrame(request) }
-            if (bitmap != null) withContext(Dispatchers.Main) { scrubFrame = bitmap }
+            // Exact frames decode the original file and can be slow; keep them
+            // off the scrub-copy lane so a drag never queues behind one.
+            val dispatcher = if (request.exact) Dispatchers.IO else decoderDispatcher
+            val bitmap = withContext(dispatcher) { decodeFrame(request) }
+            // A newer playhead position arrived while decoding: drop this one.
+            if (bitmap != null && request.seq == renderSeq.get()) {
+                withContext(Dispatchers.Main) { scrubFrame = bitmap }
+            }
         }
     }
 
-    // Warm the first frame of every clip in the open-time budget.
+    // Build each clip's scrub copy once at open, in the 5 s budget. Only the
+    // scrub overlay reads these; playback still uses the original files.
     LaunchedEffect(vm.videoPreviewSegments) {
         val segments = vm.videoPreviewSegments
         withContext(decoderDispatcher) {
             scrubFrameCache.evictAll()
-            runCatching {
+            val built = runCatching {
                 withTimeout(5_000L) {
-                    segments.forEach { segment ->
-                        val end = segment.startUs + segment.durationUs
-                        // Four warm frames per clip, spread across its window.
-                        for (i in 0 until 4) {
-                            decodeFrame(
-                                ScrubRenderRequest(
-                                    path = segment.path,
-                                    sourceUs = segment.startUs + segment.durationUs * i / 4,
-                                    minUs = segment.startUs,
-                                    maxUs = end
-                                )
-                            )
-                        }
+                    segments.map { segment ->
+                        ScrubCopy.build(
+                            context = context,
+                            sourcePath = segment.path,
+                            startUs = segment.startUs,
+                            durationUs = segment.durationUs
+                        )
                     }
                 }
+            }.getOrDefault(emptyList())
+            scrubCopies = built
+            val first = segments.firstOrNull()
+            if (first != null) {
+                val frame = built.firstOrNull()?.frameAt(first.startUs)
+                    ?: decodeFrame(
+                        ScrubRenderRequest(
+                            path = first.path,
+                            sourceUs = first.startUs,
+                            minUs = first.startUs,
+                            maxUs = first.startUs + first.durationUs
+                        )
+                    )
+                if (frame != null) withContext(Dispatchers.Main) { scrubFrame = frame }
             }
         }
     }
@@ -820,32 +859,21 @@ fun VideoEditorScreen(
                                     })
                                 }
                             },
-                            // Hidden while the decoder overlay is up, so no
-                            // stale frame from another clip shows through.
-                            modifier = Modifier
-                                .width(fittedW)
-                                .height(fittedH)
-                                .alpha(if (scrubbing) 0f else 1f)
+                            modifier = Modifier.width(fittedW).height(fittedH)
                         )
-                        // Deterministic scrub preview: one full-resolution
-                        // frame decoded at the exact clamped source time.
-                        if (scrubbing) {
-                            Box(
+                        // CapCraft-style monitor: a persistent bitmap stays on
+                        // screen until a new frame replaces it. No black gap.
+                        val frame = scrubFrame
+                        if (frame != null) {
+                            Image(
+                                frame.asImageBitmap(),
+                                null,
+                                contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .width(fittedW)
                                     .height(fittedH)
-                                    .background(Color.Black)
-                            ) {
-                                val frame = scrubFrame
-                                if (frame != null) {
-                                    Image(
-                                        frame.asImageBitmap(),
-                                        null,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-                            }
+                                    .alpha(if (isPlaying) 0f else 1f)
+                            )
                         }
                     }
                     Box(
@@ -952,21 +980,20 @@ fun VideoEditorScreen(
                             val sourceUs = segment.startUs + local
                             if (index != scrubSegmentIndex) {
                                 scrubSegmentIndex = index
-                                lastRenderedScrubUs = -1L
                                 // Keep the last frame on screen until the new
                                 // clip's frame is decoded — no black flash.
                             }
-                            if (kotlin.math.abs(sourceUs - lastRenderedScrubUs) > 12_000L) {
-                                renderRequests.trySend(
-                                    ScrubRenderRequest(
-                                        path = segment.path,
-                                        sourceUs = sourceUs,
-                                        minUs = segment.startUs,
-                                        maxUs = segment.startUs + segment.durationUs
-                                    )
+                            // Always post. Freshness is decided by the request
+                            // sequence number, never by an "already shown"
+                            // marker set before decoding finishes.
+                            postRender(
+                                ScrubRenderRequest(
+                                    path = segment.path,
+                                    sourceUs = sourceUs,
+                                    minUs = segment.startUs,
+                                    maxUs = segment.startUs + segment.durationUs
                                 )
-                                lastRenderedScrubUs = sourceUs
-                            }
+                            )
                             positionUs = us
                             lastScrubSeekMs = now
                         }
@@ -974,7 +1001,30 @@ fun VideoEditorScreen(
                 },
                 onScrubEnd = {
                     seekTimeline(vm.videoPlayheadUs)
-                    lastRenderedScrubUs = -1L
+                    // CapCraft-style rest: once the playhead stops, show the
+                    // exact frame from the original file, not the scrub copy.
+                    val segments = vm.videoPreviewSegments
+                    var index = segments.lastIndex
+                    for (i in segments.indices) {
+                        val s = segments[i]
+                        if (vm.videoPlayheadUs < s.timelineStartUs + s.durationUs) {
+                            index = i
+                            break
+                        }
+                    }
+                    segments.getOrNull(index)?.let { s ->
+                        val local = (vm.videoPlayheadUs - s.timelineStartUs)
+                            .coerceIn(0L, s.durationUs)
+                        postRender(
+                            ScrubRenderRequest(
+                                path = s.path,
+                                sourceUs = s.startUs + local,
+                                minUs = s.startUs,
+                                maxUs = s.startUs + s.durationUs,
+                                exact = true
+                            )
+                        )
+                    }
                     scrubbing = false
                 },
                 onMoveVideo = { id, start -> vm.moveVideoClip(id, start) },
