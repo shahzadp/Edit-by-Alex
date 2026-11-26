@@ -109,6 +109,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.alex.photoeditor.core.ScrubCopy
+import com.alex.photoeditor.core.VideoStore
 import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.ui.EditorViewModel
 import com.alex.photoeditor.ui.components.NamedActionIconButton
@@ -118,6 +119,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -166,6 +168,7 @@ fun VideoEditorScreen(
     // at open; dragging reads one file per instant.
     var scrubCopies by remember { mutableStateOf<List<ScrubCopy?>>(emptyList()) }
     var scrubFrame by remember { mutableStateOf<Bitmap?>(null) }
+    var showScrubLoading by remember { mutableStateOf(false) }
     val scrubFrameCache = remember { android.util.LruCache<String, Bitmap>(12) }
     var scrubSegmentIndex by remember { mutableStateOf(0) }
     // All per-frame work happens on one dedicated thread; the UI only posts
@@ -189,6 +192,17 @@ fun VideoEditorScreen(
 
     fun comingNext(feature: String): () -> Unit = {
         clipActionHint = "$feature editing is coming in the next update."
+    }
+
+    // Debounce the loading screen: progress can settle around a boundary and
+    // a short delay prevents the flash/hide/flash cycle during imports.
+    LaunchedEffect(vm.scrubPrep) {
+        if (vm.scrubPrep is EditorViewModel.ScrubPrepState.Preparing) {
+            showScrubLoading = true
+        } else {
+            delay(250L)
+            showScrubLoading = false
+        }
     }
 
     // Upgrades skipped onboarding, so ask for notifications once at the first
@@ -494,24 +508,18 @@ fun VideoEditorScreen(
         }
     }
 
-    // Build each clip's scrub copy once at open, in the 5 s budget. Only the
-    // scrub overlay reads these; playback still uses the original files.
-    LaunchedEffect(vm.videoPreviewSegments) {
+    // Copies are built at import time by the ViewModel. Adopt whatever exists
+    // now and again when preparation advances; never build in the editor.
+    LaunchedEffect(vm.videoPreviewSegments, vm.scrubPrep) {
         val segments = vm.videoPreviewSegments
         withContext(decoderDispatcher) {
             scrubFrameCache.evictAll()
-            val built = runCatching {
-                withTimeout(5_000L) {
-                    segments.map { segment ->
-                        ScrubCopy.build(
-                            context = context,
-                            sourcePath = segment.path,
-                            startUs = segment.startUs,
-                            durationUs = segment.durationUs
-                        )
-                    }
-                }
-            }.getOrDefault(emptyList())
+            val built = segments.map { segment ->
+                val full = runCatching {
+                    VideoStore.durationUs(File(segment.path))
+                }.getOrDefault(segment.durationUs)
+                ScrubCopy.existing(context, segment.path, full)
+            }
             scrubCopies = built
             val first = segments.firstOrNull()
             if (first != null) {
@@ -1119,6 +1127,47 @@ fun VideoEditorScreen(
 
             // Cut moved into the selected clip's action bar; the add/stitch
             // tools moved up into the timeline header.
+        }
+
+        val prep = vm.scrubPrep
+        if (showScrubLoading && prep is EditorViewModel.ScrubPrepState.Preparing) {
+            ScrubLoadingScreen(prep.percent)
+        }
+    }
+}
+
+/** Brief first-open screen while a new video's scrub copy is being written. */
+@Composable
+private fun ScrubLoadingScreen(percent: Int) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .clickable(enabled = true, onClick = {}),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier.padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(18.dp))
+            Text(
+                "Preparing video for smooth scrubbing…",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(Modifier.height(12.dp))
+            LinearProgressIndicator(
+                progress = (percent.coerceIn(0, 100)) / 100f,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "$percent%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

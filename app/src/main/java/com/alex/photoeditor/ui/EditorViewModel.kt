@@ -37,6 +37,7 @@ import com.alex.photoeditor.core.ImageLayer
 import com.alex.photoeditor.core.PreviewState
 import com.alex.photoeditor.core.ProjectStore
 import com.alex.photoeditor.core.ProjectSummary
+import com.alex.photoeditor.core.ScrubCopy
 import com.alex.photoeditor.core.StrokePoint
 import com.alex.photoeditor.core.TapSelectEngine
 import com.alex.photoeditor.core.TimelineClip
@@ -284,6 +285,59 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var isPreparingPreview by mutableStateOf(false)
         private set
+
+    /** Background scrub-copy preparation, shown as a brief loading screen. */
+    sealed class ScrubPrepState {
+        object Idle : ScrubPrepState()
+        data class Preparing(val percent: Int) : ScrubPrepState()
+        object Ready : ScrubPrepState()
+    }
+
+    var scrubPrep by mutableStateOf<ScrubPrepState>(ScrubPrepState.Idle)
+        private set
+    private val scrubBuilding = mutableSetOf<String>()
+
+    /**
+     * Starts (or adopts) the scrub copy for a source file at import time.
+     *
+     * TODO (next session): short videos currently show the full-screen loading
+     * for about as long as long videos. The sparse-pass target and frame decode
+     * cadence should scale with duration so short clips finish almost instantly.
+     */
+    fun ensureScrubCopy(path: String, durationUs: Long) {
+        if (durationUs <= 0L || path in scrubBuilding) return
+        val app = getApplication<Application>()
+        if (ScrubCopy.existing(app, path, durationUs) != null) {
+            scrubPrep = ScrubPrepState.Ready
+            return
+        }
+        scrubBuilding.add(path)
+        scrubPrep = ScrubPrepState.Preparing(0)
+        viewModelScope.launch(Dispatchers.IO) {
+            var announced = false
+            val result = ScrubCopy.build(app, path, durationUs) { written, total ->
+                withContext(Dispatchers.Main) {
+                    // Announce completion only once; further refinement of the
+                    // copy must never re-show or flicker the loading screen.
+                    if (announced) return@withContext
+                    val target = (total + 3) / 4
+                    val percent = (written * 100 / target.coerceAtLeast(1))
+                        .coerceIn(0, 100)
+                    if (percent >= 100) {
+                        announced = true
+                        scrubPrep = ScrubPrepState.Ready
+                    } else {
+                        scrubPrep = ScrubPrepState.Preparing(percent)
+                    }
+                }
+            }
+            scrubBuilding.remove(path)
+            if (result == null && !announced) withContext(Dispatchers.Main) {
+                if (scrubPrep is ScrubPrepState.Preparing) scrubPrep = ScrubPrepState.Idle
+            }
+        }
+    }
+
     private var previewJob: Job? = null
     private var previewGeneration = 0
 
@@ -312,7 +366,9 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             videoSourcePath = file.absolutePath
             videoUri = Uri.fromFile(file)
             videoDraftId = null
-            initVideoTimeline(VideoStore.durationUs(file))
+            val durationUs = VideoStore.durationUs(file)
+            ensureScrubCopy(file.absolutePath, durationUs)
+            initVideoTimeline(durationUs)
             statusMessage = null
             showGallery = false
             showVideoEditor = true
@@ -578,6 +634,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 statusMessage = "That video could not be read"
                 return@launch
             }
+            ensureScrubCopy(file.absolutePath, length)
             pushVideoHistory()
             videoClips = packVideoClips(
                 videoClips + TimelineClip(
@@ -933,6 +990,13 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             videoSourcePath = path
             videoUri = Uri.fromFile(File(path))
             videoClips = packVideoClips(draft.videoClips)
+            // Re-adopt any cached scrub copies; start missing ones in background.
+            videoClips.map { it.sourcePath }.distinct().forEach { source ->
+                val length = runCatching {
+                    VideoStore.durationUs(File(source))
+                }.getOrDefault(0L)
+                if (length > 0L) ensureScrubCopy(source, length)
+            }
             audioClips = normalizeAudioClips(draft.audioClips)
             videoDurationUs = draft.videoClips.sumOf { it.durationUs }
             videoPlayheadUs = 0L
