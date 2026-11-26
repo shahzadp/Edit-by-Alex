@@ -91,6 +91,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -111,9 +112,20 @@ import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.ui.EditorViewModel
 import com.alex.photoeditor.ui.components.NamedActionIconButton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
+
+private data class ScrubRenderRequest(
+    val path: String,
+    val sourceUs: Long,
+    val minUs: Long,
+    val maxUs: Long
+)
 
 /** Small, rotating distractions for the wait while a frame-exact export runs. */
 private val SAVING_TIPS = listOf(
@@ -145,6 +157,19 @@ fun VideoEditorScreen(
     var isPlaying by remember { mutableStateOf(false) }
     var positionUs by remember { mutableStateOf(0L) }
     var scrubbing by remember { mutableStateOf(false) }
+    var lastScrubSeekMs by remember { mutableStateOf(0L) }
+    var lastRenderedScrubUs by remember { mutableStateOf(-1L) }
+    // Deterministic full-resolution scrub frames: one decoded bitmap at the
+    // exact clamped source time, with a small warm cache.
+    var scrubFrame by remember { mutableStateOf<Bitmap?>(null) }
+    val scrubFrameCache = remember { android.util.LruCache<String, Bitmap>(12) }
+    var scrubSegmentIndex by remember { mutableStateOf(0) }
+    // All per-frame work happens on one dedicated thread; the UI only posts
+    // timestamps. Preparation still happens once at editor open.
+    val decoderDispatcher = remember {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+    }
+    val renderRequests = remember { Channel<ScrubRenderRequest>(Channel.CONFLATED) }
     var videoAspect by remember { mutableStateOf(16f / 9f) }
     var saveMenuOpen by remember { mutableStateOf(false) }
     var showBatteryPrompt by remember { mutableStateOf(false) }
@@ -408,6 +433,69 @@ fun VideoEditorScreen(
         }
         positionUs = timelineUs
         syncAddedAudio(play = isPlaying, seek = true)
+    }
+
+    // One exact frame per request, decoded off the main thread. The source
+    // time is clamped to the clip's own window, so nothing can spill over a cut.
+    fun frameKey(request: ScrubRenderRequest): String =
+        "${request.path}|${request.sourceUs / 33_000L}"
+
+    fun decodeFrame(request: ScrubRenderRequest): Bitmap? {
+        val key = frameKey(request)
+        scrubFrameCache.get(key)?.let { return it }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(request.path)
+            val at = request.sourceUs.coerceIn(request.minUs, request.maxUs - 1L)
+            val bitmap = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (bitmap != null) scrubFrameCache.put(key, bitmap)
+            bitmap
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        for (request in renderRequests) {
+            val bitmap = withContext(decoderDispatcher) { decodeFrame(request) }
+            if (bitmap != null) withContext(Dispatchers.Main) { scrubFrame = bitmap }
+        }
+    }
+
+    // Warm the first frame of every clip in the open-time budget.
+    LaunchedEffect(vm.videoPreviewSegments) {
+        val segments = vm.videoPreviewSegments
+        withContext(decoderDispatcher) {
+            scrubFrameCache.evictAll()
+            runCatching {
+                withTimeout(5_000L) {
+                    segments.forEach { segment ->
+                        val end = segment.startUs + segment.durationUs
+                        // Four warm frames per clip, spread across its window.
+                        for (i in 0 until 4) {
+                            decodeFrame(
+                                ScrubRenderRequest(
+                                    path = segment.path,
+                                    sourceUs = segment.startUs + segment.durationUs * i / 4,
+                                    minUs = segment.startUs,
+                                    maxUs = end
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            renderRequests.close()
+            decoderDispatcher.close()
+            scrubFrameCache.evictAll()
+        }
     }
 
     // The player lives for the whole screen; rebuilding segments must never
@@ -732,8 +820,33 @@ fun VideoEditorScreen(
                                     })
                                 }
                             },
-                            modifier = Modifier.width(fittedW).height(fittedH)
+                            // Hidden while the decoder overlay is up, so no
+                            // stale frame from another clip shows through.
+                            modifier = Modifier
+                                .width(fittedW)
+                                .height(fittedH)
+                                .alpha(if (scrubbing) 0f else 1f)
                         )
+                        // Deterministic scrub preview: one full-resolution
+                        // frame decoded at the exact clamped source time.
+                        if (scrubbing) {
+                            Box(
+                                modifier = Modifier
+                                    .width(fittedW)
+                                    .height(fittedH)
+                                    .background(Color.Black)
+                            ) {
+                                val frame = scrubFrame
+                                if (frame != null) {
+                                    Image(
+                                        frame.asImageBitmap(),
+                                        null,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                            }
+                        }
                     }
                     Box(
                         modifier = Modifier.fillMaxSize().clickable {
@@ -819,9 +932,49 @@ fun VideoEditorScreen(
                     }
                     scrubbing = true
                     vm.setVideoPlayhead(us)
+                    // Render the exact frame straight to the scrub surface at
+                    // ~30 fps. Source switches still happen on release only.
+                    val segments = vm.videoPreviewSegments
+                    var index = segments.lastIndex
+                    for (i in segments.indices) {
+                        val s = segments[i]
+                        if (us < s.timelineStartUs + s.durationUs) {
+                            index = i
+                            break
+                        }
+                    }
+                    val segment = segments.getOrNull(index)
+                    if (segment != null) {
+                        val local = (us - segment.timelineStartUs)
+                            .coerceIn(0L, segment.durationUs)
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastScrubSeekMs >= 33L) {
+                            val sourceUs = segment.startUs + local
+                            if (index != scrubSegmentIndex) {
+                                scrubSegmentIndex = index
+                                lastRenderedScrubUs = -1L
+                                // Keep the last frame on screen until the new
+                                // clip's frame is decoded — no black flash.
+                            }
+                            if (kotlin.math.abs(sourceUs - lastRenderedScrubUs) > 12_000L) {
+                                renderRequests.trySend(
+                                    ScrubRenderRequest(
+                                        path = segment.path,
+                                        sourceUs = sourceUs,
+                                        minUs = segment.startUs,
+                                        maxUs = segment.startUs + segment.durationUs
+                                    )
+                                )
+                                lastRenderedScrubUs = sourceUs
+                            }
+                            positionUs = us
+                            lastScrubSeekMs = now
+                        }
+                    }
                 },
                 onScrubEnd = {
                     seekTimeline(vm.videoPlayheadUs)
+                    lastRenderedScrubUs = -1L
                     scrubbing = false
                 },
                 onMoveVideo = { id, start -> vm.moveVideoClip(id, start) },

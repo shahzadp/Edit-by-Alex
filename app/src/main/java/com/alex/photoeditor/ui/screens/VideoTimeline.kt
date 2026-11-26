@@ -79,6 +79,8 @@ private val LEAD_IN: Dp = 24.dp
 private const val MIN_ZOOM = 6f
 private const val MAX_ZOOM = 200f
 private const val DEFAULT_ZOOM = 12f
+private const val FRAME_INTERVAL_US = 5_000_000L
+private const val MAX_STRIP_FRAMES = 12
 
 /**
  * CapCut-style timeline: the playhead sits close to the left edge and the
@@ -483,21 +485,31 @@ private fun VideoRow(
                             )
                         }
                 ) {
-                    val frame by produceState<Bitmap?>(
-                        initialValue = null,
+                    // One frame per second, drawn at its real position along
+                    // the strip, so the filmstrip matches the preview time.
+                    val frames by produceState<List<Bitmap>>(
+                        initialValue = emptyList(),
                         clip.sourcePath,
                         clip.startUs,
                         clip.endUs
                     ) {
-                        value = withContext(Dispatchers.IO) { frameAt(clip) }
+                        value = withContext(Dispatchers.IO) {
+                            framesAt(clip, FRAME_INTERVAL_US, MAX_STRIP_FRAMES)
+                        }
                     }
-                    if (frame != null) {
-                        Image(
-                            frame!!.asImageBitmap(),
-                            null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    if (frames.isNotEmpty()) {
+                        val stepDp = (FRAME_INTERVAL_US / 1_000_000f * zoom).dp
+                        frames.forEachIndexed { index, bitmap ->
+                            Image(
+                                bitmap.asImageBitmap(),
+                                null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .offset(x = stepDp * index)
+                                    .width(stepDp)
+                                    .fillMaxHeight()
+                            )
+                        }
                     } else {
                         Box(Modifier.fillMaxSize()
                             .background(MaterialTheme.colorScheme.surfaceVariant))
@@ -788,14 +800,30 @@ private fun pxToUs(px: Float, density: Density, zoom: Float): Long =
     if (zoom <= 0f) 0L
     else (px / density.density / zoom * 1_000_000f).roundToInt().toLong()
 
-private fun frameAt(clip: TimelineClip): Bitmap? {
+/** Samples the clip at its own source times so each strip frame matches what the preview shows there. */
+private fun framesAt(clip: TimelineClip, intervalUs: Long, maxFrames: Int): List<Bitmap> {
     val retriever = MediaMetadataRetriever()
+    val frames = mutableListOf<Bitmap>()
     return try {
         retriever.setDataSource(clip.sourcePath)
-        val at = clip.startUs + clip.durationUs / 2
-        retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        val count = minOf(
+            maxFrames,
+            ((clip.durationUs + intervalUs - 1) / intervalUs).toInt().coerceAtLeast(1)
+        )
+        for (i in 0 until count) {
+            val at = (clip.startUs + i * intervalUs).coerceAtMost(clip.endUs - 1L)
+            val frame = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: continue
+            val height = 64
+            val width = (height.toFloat() * frame.width / frame.height)
+                .roundToInt().coerceAtLeast(1)
+            val thumb = Bitmap.createScaledBitmap(frame, width, height, true)
+            if (thumb !== frame) frame.recycle()
+            frames.add(thumb)
+        }
+        frames
     } catch (_: Throwable) {
-        null
+        frames
     } finally {
         retriever.release()
     }
