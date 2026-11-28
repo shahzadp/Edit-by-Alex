@@ -62,6 +62,10 @@ data class VideoDraft(
     val name: String,
     val videoClips: List<TimelineClip> = emptyList(),
     val audioClips: List<TimelineClip> = emptyList(),
+    /** CapCraft's project and document, kept so overlays, body effects and
+     * titles survive reopening beyond what the simple clip list can express. */
+    val engineProjectPath: String? = null,
+    val engineDocument: String? = null,
     val modifiedAt: Long = System.currentTimeMillis()
 )
 
@@ -69,7 +73,15 @@ data class VideoDraft(
 @Serializable
 data class VideoExportRequest(
     val videoClips: List<TimelineClip> = emptyList(),
-    val audioClips: List<TimelineClip> = emptyList()
+    val audioClips: List<TimelineClip> = emptyList(),
+    /** Short side in pixels, when the caller offers a quality choice. */
+    val exportResolution: Int? = null,
+    val exportFps: Int? = null,
+    val exportBitrateKbps: Int? = null,
+    /** When set, pixels come from this CapCraft engine project (full timeline). */
+    val engineProjectPath: String? = null,
+    /** The engine's own timeline length, not the sum of exported source clips. */
+    val timelineDurationUs: Long? = null
 )
 
 /**

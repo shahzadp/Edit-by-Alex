@@ -162,6 +162,9 @@ kotlin {
 }
 
 dependencies {
+    // CapCraft editor module (also supplies the UniFFI engine bindings).
+    implementation(project(":capcraft-editor"))
+
     val composeBom = platform(libs.androidx.compose.bom)
     implementation(composeBom)
 

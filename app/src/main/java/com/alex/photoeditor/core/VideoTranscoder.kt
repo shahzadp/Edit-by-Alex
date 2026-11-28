@@ -12,11 +12,13 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.alex.photoeditor.engine.EngineRenderer
+import io.github.artcraftandroid.capcraft.core.MobileSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Re-encodes the whole timeline into one H.264 MP4 that matches what the
@@ -56,7 +58,12 @@ object VideoTranscoder {
         clips: List<TimelineClip>,
         output: File,
         onProgress: (Float) -> Unit = {},
-        replacementAudio: List<TimelineClip> = emptyList()
+        replacementAudio: List<TimelineClip> = emptyList(),
+        exportResolution: Int? = null,
+        exportFps: Int? = null,
+        exportBitrateKbps: Int? = null,
+        engineProjectPath: String? = null,
+        timelineDurationUs: Long? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         lastAudioWarning = null
@@ -64,7 +71,10 @@ object VideoTranscoder {
         onProgress(0.01f)
         try {
             Result.success(
-                transcode(context, clips, output, onProgress, replacementAudio)
+                transcode(
+                    context, clips, output, onProgress, replacementAudio,
+                    exportResolution, exportFps, exportBitrateKbps, engineProjectPath, timelineDurationUs,
+                )
             ).also {
                 android.util.Log.w(
                     "EBX-TRANSCODE",
@@ -95,7 +105,12 @@ object VideoTranscoder {
         clips: List<TimelineClip>,
         output: File,
         onProgress: (Float) -> Unit,
-        replacementAudio: List<TimelineClip>
+        replacementAudio: List<TimelineClip>,
+        exportResolution: Int?,
+        exportFps: Int?,
+        exportBitrateKbps: Int?,
+        engineProjectPath: String?,
+        timelineDurationUs: Long?
     ): File {
         val active = clips.filter { it.durationUs > 0L }.let { list ->
             // Clips are exported in timeline order, not list order, so a moved
@@ -114,7 +129,8 @@ object VideoTranscoder {
         // instead of burning minutes of encoding.
         // The stream-copy fast path always copies the source's embedded audio,
         // so it is only valid when original sound is kept and nothing replaces it.
-        if (replacementAudio.isEmpty() && active.none { it.muted } &&
+        if (engineProjectPath == null &&
+            replacementAudio.isEmpty() && active.none { it.muted } &&
             active.none { it.effectId != null } &&
             active.size == 1 && active.first().startUs <= 0L && first.durationUs > 0L &&
             active.first().endUs >= first.durationUs - 40_000L
@@ -132,8 +148,13 @@ object VideoTranscoder {
         val hint = if (sharedRotation) first.rotation else 0
         val canvasW = if (sharedRotation) first.width else displayWidth(first)
         val canvasH = if (sharedRotation) first.height else displayHeight(first)
-        val encW = even(canvasW)
-        val encH = even(canvasH)
+        // A chosen quality reports the short side; keep the source aspect.
+        val scale = exportResolution?.takeIf { it > 0 }
+            ?.let { it.toFloat() / minOf(canvasW, canvasH).coerceAtLeast(1) }
+            ?: 1f
+        val encW = even((canvasW * scale).roundToInt())
+        val encH = even((canvasH * scale).roundToInt())
+        val outFps = exportFps?.takeIf { it in 12..60 } ?: FRAME_RATE
 
         // The whole timeline's audio is decoded and encoded up front, before the
         // muxer exists. An audio problem can then never abort the video, and the
@@ -163,7 +184,9 @@ object VideoTranscoder {
             }
         }
 
-        val encoderChoice = encoderSetup(encW, encH, bitRateFor(encW, encH, first.bitRate))
+        val bitRate = exportBitrateKbps?.takeIf { it > 0 }
+            ?: bitRateFor(encW, encH, first.bitRate)
+        val encoderChoice = encoderSetup(encW, encH, bitRate, outFps)
         val sink = Sink(output, audio.format, hint)
         val packer = FramePacker(encW, encH, encoderChoice.interleaved)
         val info = MediaCodec.BufferInfo()
@@ -195,26 +218,53 @@ object VideoTranscoder {
                     "audioSamples=${audio.samples.size}"
             )
 
-            for (clip in active) {
-                val clipStartedAt = System.currentTimeMillis()
-                val clipRotation = if (sharedRotation) 0 else probes[clip.sourcePath]?.rotation ?: 0
-                val frames = if (clip.effectId != null) {
-                    encodeEngineClip(context, clip, offsetUs, encoder, sink, packer, info, ::frameDone)
-                } else {
-                    encodeClip(
-                        context, clip, offsetUs, encoder, sink, packer, info, clipRotation,
-                        onFrame = ::frameDone
-                    )
-                }
+            if (engineProjectPath != null) {
+                // CapCraft's timeline owns every visual element - titles,
+                // overlays, effects, masks, reverse copies, transitions. Ask
+                // the engine for the composited frame at each output time and
+                // keep your encoder, muxer and audio mixdown.
+                val started = System.currentTimeMillis()
+                // The engine's own duration includes text, overlays and effect
+                // layers; summing exported source clips would double-count them.
+                val engineDuration = timelineDurationUs?.takeIf { it > 0L }
+                    ?: totalTimelineUs
+                val frames = encodeEngineTimeline(
+                    context, engineProjectPath, offsetUs, engineDuration,
+                    encoder, sink, packer, info, ::frameDone, outFps,
+                )
                 if (frames == 0) {
-                    throw IllegalStateException("One of the clips has no usable frames")
+                    throw IllegalStateException("The engine produced no frames")
                 }
-                flushAudio(offsetUs + clip.durationUs)
+                flushAudio(offsetUs + engineDuration)
+                offsetUs += engineDuration
                 android.util.Log.w(
                     "EBX-TRANSCODE",
-                    "clip $frames frames took ${System.currentTimeMillis() - clipStartedAt} ms"
+                    "engine timeline $frames frames took ${System.currentTimeMillis() - started} ms"
                 )
-                offsetUs += clip.durationUs
+            } else {
+                for (clip in active) {
+                    val clipStartedAt = System.currentTimeMillis()
+                    val clipRotation = if (sharedRotation) 0 else probes[clip.sourcePath]?.rotation ?: 0
+                    val frames = if (clip.effectId != null) {
+                        encodeEngineClip(
+                            context, clip, offsetUs, encoder, sink, packer, info, ::frameDone, outFps
+                        )
+                    } else {
+                        encodeClip(
+                            context, clip, offsetUs, encoder, sink, packer, info, clipRotation,
+                            onFrame = ::frameDone, outputFps = outFps,
+                        )
+                    }
+                    if (frames == 0) {
+                        throw IllegalStateException("One of the clips has no usable frames")
+                    }
+                    flushAudio(offsetUs + clip.durationUs)
+                    android.util.Log.w(
+                        "EBX-TRANSCODE",
+                        "clip $frames frames took ${System.currentTimeMillis() - clipStartedAt} ms"
+                    )
+                    offsetUs += clip.durationUs
+                }
             }
 
             // Flush: end of stream, then drain everything still inside the codec.
@@ -253,6 +303,45 @@ object VideoTranscoder {
     }
 
     /**
+     * Renders the whole CapCraft timeline through the engine. Used for
+     * exports started in the vendored editor: text, overlays, effects,
+     * masks, reverse copies and transitions all live in the engine document,
+     * so only its compositor can produce them.
+     */
+    private fun encodeEngineTimeline(
+        context: Context,
+        projectPath: String,
+        offsetUs: Long,
+        durationUs: Long,
+        encoder: MediaCodec,
+        sink: Sink,
+        packer: FramePacker,
+        info: MediaCodec.BufferInfo,
+        onFrame: (Long) -> Unit,
+        fps: Int,
+    ): Int {
+        EngineRenderer.init(context.applicationContext)
+        val session = MobileSession.open(projectPath)
+        var frames = 0
+        val step = 1_000_000L / fps.coerceAtLeast(1)
+        try {
+            var t = 0L
+            while (t < durationUs) {
+                val rgba = EngineRenderer.rgba(session, t, packer.width, packer.height)
+                packer.packRgba(rgba, packer.width, packer.height)
+                val timelineUs = offsetUs + t
+                onFrame(timelineUs)
+                feedEncoder(encoder, packer, timelineUs, sink, info)
+                frames++
+                t += step
+            }
+        } finally {
+            session.close()
+        }
+        return frames
+    }
+
+    /**
      * Renders one filtered clip through the CapCraft engine and pushes the
      * resulting frames to the same encoder the native path uses. Preview and
      * export therefore call the identical renderer for an effect, which is
@@ -267,11 +356,12 @@ object VideoTranscoder {
         packer: FramePacker,
         info: MediaCodec.BufferInfo,
         onFrame: (Long) -> Unit,
+        outputFps: Int = FRAME_RATE,
     ): Int {
         val effect = clip.effectId ?: return 0
         val app = context.applicationContext
         EngineRenderer.init(app)
-        val fps = 30
+        val fps = outputFps
         val key = "export|${clip.id}|${clip.sourcePath}|${clip.startUs}|" +
             "${clip.endUs}|$effect|${clip.effectIntensity}"
         val session = EngineRenderer.sessionFor(
@@ -303,8 +393,11 @@ object VideoTranscoder {
         packer: FramePacker,
         info: MediaCodec.BufferInfo,
         rotation: Int,
-        onFrame: (Long) -> Unit
+        onFrame: (Long) -> Unit,
+        outputFps: Int = FRAME_RATE
     ): Int {
+        val frameInterval = 1_000_000L / outputFps.coerceAtLeast(1)
+        var lastPushed = -1L
         val extractor = MediaExtractor()
         val descriptor = context.contentResolver.openFileDescriptor(
             Uri.fromFile(File(clip.sourcePath)), "r"
@@ -372,12 +465,19 @@ object VideoTranscoder {
                     if (info.size > 0 && sourcePts >= clip.startUs && sourcePts <= clip.endUs) {
                         val image = decoder.getOutputImage(outIndex)
                         if (image != null) {
-                            packer.pack(image, rotation)
-                            image.close()
-                            frames++
                             val timelineUs = offsetUs + (sourcePts - clip.startUs)
                             onFrame(timelineUs)
-                            feedEncoder(encoder, packer, timelineUs, sink, info)
+                            // A lower chosen frame rate drops intermediate
+                            // source frames instead of rewriting their PTS.
+                            if (lastPushed < 0L ||
+                                timelineUs - lastPushed >= frameInterval - 2_000L
+                            ) {
+                                packer.pack(image, rotation)
+                                frames++
+                                feedEncoder(encoder, packer, timelineUs, sink, info)
+                                lastPushed = timelineUs
+                            }
+                            image.close()
                         }
                     }
                     decoder.releaseOutputBuffer(outIndex, false)
@@ -894,7 +994,7 @@ object VideoTranscoder {
      * Picks the AVC encoder first and derives the color format from that same
      * codec, so `configure()` can never be given a format the codec rejects.
      */
-    private fun encoderSetup(width: Int, height: Int, bitRate: Int): EncoderChoice {
+    private fun encoderSetup(width: Int, height: Int, bitRate: Int, fps: Int = FRAME_RATE): EncoderChoice {
         val semi = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
         val flexible = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         val planar = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
@@ -902,7 +1002,7 @@ object VideoTranscoder {
 
         val base = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             // Ask for throughput rather than realtime pacing; this is an
             // offline export, so waiting on a frame clock only wastes time.

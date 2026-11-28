@@ -46,6 +46,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,6 +65,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.alex.photoeditor.R
+import com.alex.photoeditor.engine.CapCraftEditorBridge
+import io.github.artcraftandroid.capcraft.CapCraftEditorActivity
+import com.alex.photoeditor.ui.EditorFlavor
 import com.alex.photoeditor.ui.EditorTool
 import com.alex.photoeditor.ui.EditorViewModel
 import com.alex.photoeditor.ui.rememberSafeArea
@@ -99,6 +103,12 @@ fun EditorScreen(
     onPickVideo: () -> Unit = {},
     onPickAudio: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    LaunchedEffect(vm.capcraftLaunchDraft) {
+        val draft = vm.takeCapcraftLaunch() ?: return@LaunchedEffect
+        CapCraftEditorBridge.attach(context)
+        CapCraftEditorActivity.launch(context, draft, "")
+    }
     val state by vm.preview.collectAsStateWithLifecycle()
 
     // The window is edge-to-edge, so the notch and the navigation bar overlap

@@ -45,7 +45,12 @@ object VideoExportJob {
                 onProgress,
                 replacementAudio = if (request.audioClips.isNotEmpty()) {
                     request.audioClips
-                } else emptyList()
+                } else emptyList(),
+                exportResolution = request.exportResolution,
+                exportFps = request.exportFps,
+                exportBitrateKbps = request.exportBitrateKbps,
+                engineProjectPath = request.engineProjectPath,
+                timelineDurationUs = request.timelineDurationUs,
             )
             lastWarning = VideoTranscoder.lastAudioWarning
             lastAudioPackets = VideoTranscoder.lastAudioPackets

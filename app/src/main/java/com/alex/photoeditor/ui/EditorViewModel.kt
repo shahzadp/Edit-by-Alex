@@ -44,6 +44,8 @@ import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.core.TimelineClipKind
 import com.alex.photoeditor.core.VideoDraft
 import com.alex.photoeditor.core.VideoDraftStore
+import com.alex.photoeditor.engine.CapCraftEditorBridge
+import io.github.artcraftandroid.capcraft.CapCraftEditorActivity
 import com.alex.photoeditor.core.VideoExportJob
 import com.alex.photoeditor.core.VideoExportRequest
 import com.alex.photoeditor.core.VideoExportService
@@ -59,6 +61,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.roundToInt
@@ -236,6 +239,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ video editor
 
     var showVideoEditor by mutableStateOf(false)
+    /** Set instead of [showVideoEditor] when the CapCraft editor will open. */
+    var capcraftLaunchDraft by mutableStateOf<String?>(null)
         private set
 
     var videoUri by mutableStateOf<Uri?>(null)
@@ -259,6 +264,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var isStitching by mutableStateOf(false)
         private set
     var videoDraftId by mutableStateOf<String?>(null)
+    /** Engine-backed fields of the loaded draft; kept so a CapCraft draft
+     * reopened from Projects still carries its overlays and effects. */
+    private var videoEngineProjectPath by mutableStateOf<String?>(null)
+    private var videoEngineDocument by mutableStateOf<String?>(null)
         private set
 
     /**
@@ -337,12 +346,20 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             videoSourcePath = file.absolutePath
             videoUri = Uri.fromFile(file)
             videoDraftId = null
+            videoEngineProjectPath = null
+            videoEngineDocument = null
             val durationUs = VideoStore.durationUs(file)
-            ensureScrubCopy(file.absolutePath, durationUs)
+            if (!EditorFlavor.USE_CAPCRAFT_EDITOR) ensureScrubCopy(file.absolutePath, durationUs)
             initVideoTimeline(durationUs)
             statusMessage = null
             showGallery = false
-            showVideoEditor = true
+            if (EditorFlavor.USE_CAPCRAFT_EDITOR) {
+                val draft = Json.encodeToString(currentVideoDraft())
+                CapCraftEditorBridge.attach(getApplication())
+                CapCraftEditorActivity.launch(getApplication(), draft, "", CapCraftEditorBridge.projectPathFor(draft))
+            } else {
+                showVideoEditor = true
+            }
         }
     }
 
@@ -361,6 +378,8 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         videoPreviewSegments = emptyList()
         isPreparingPreview = false
         videoDraftId = null
+        videoEngineProjectPath = null
+        videoEngineDocument = null
         videoUndo.clear()
         videoRedo.clear()
         updateVideoHistoryFlags()
@@ -854,13 +873,27 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------- video drafts
 
+    /** Consumes the pending CapCraft editor launch, if any. */
+    fun takeCapcraftLaunch(): String? {
+        val draft = capcraftLaunchDraft ?: return null
+        capcraftLaunchDraft = null
+        return draft
+    }
+    /** Hands the current draft to the CapCraft editor bridge and leaves the gallery. */
+    fun takeVideoEditorLaunch(): String? {
+        if (!showVideoEditor) return null
+        showVideoEditor = false
+        return Json.encodeToString(currentVideoDraft())
+    }
     private fun currentVideoDraft(): VideoDraft {
         val name = videoSourcePath?.let { File(it).nameWithoutExtension } ?: "Video"
         return VideoDraft(
             id = videoDraftId ?: java.util.UUID.randomUUID().toString(),
             name = name,
             videoClips = videoClips,
-            audioClips = audioClips
+            audioClips = audioClips,
+            engineProjectPath = videoEngineProjectPath,
+            engineDocument = videoEngineDocument,
         )
     }
 
@@ -988,7 +1021,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             videoUri = Uri.fromFile(File(path))
             videoClips = packVideoClips(draft.videoClips)
             // Re-adopt any cached scrub copies; start missing ones in background.
-            videoClips.map { it.sourcePath }.distinct().forEach { source ->
+            if (!EditorFlavor.USE_CAPCRAFT_EDITOR) videoClips.map { it.sourcePath }.distinct().forEach { source ->
                 val length = runCatching {
                     VideoStore.durationUs(File(source))
                 }.getOrDefault(0L)
@@ -1001,10 +1034,18 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             videoRedo.clear()
             updateVideoHistoryFlags()
             videoDraftId = draft.id
+            videoEngineProjectPath = draft.engineProjectPath
+            videoEngineDocument = draft.engineDocument
             rebuildPreview()
             showProjects = false
             showGallery = false
-            showVideoEditor = true
+            if (EditorFlavor.USE_CAPCRAFT_EDITOR) {
+                val draft = Json.encodeToString(currentVideoDraft())
+                CapCraftEditorBridge.attach(getApplication())
+                CapCraftEditorActivity.launch(getApplication(), draft, "", CapCraftEditorBridge.projectPathFor(draft))
+            } else {
+                showVideoEditor = true
+            }
         }
     }
 
