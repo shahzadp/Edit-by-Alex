@@ -107,6 +107,24 @@
 }
 
 # ---------------------------------------------------------------------------
+# JNA (UniFFI's Kotlin bindings use it to call the CapCraft engine)
+# ---------------------------------------------------------------------------
+# JNA loads its native library and discovers its own classes reflectively.
+# Shrinking any part of it leaves com.sun.jna.Native present but unusable,
+# which surfaces as NoClassDefFoundError at the first engine call.
+-keep class com.sun.jna.** { *; }
+-keep interface com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**
+
+# UniFFI's generated Kotlin bindings are JNA Structures whose fields are
+# matched to native struct members by NAME. R8 must not rename, strip or
+# reorder them: doing so breaks every call into the engine with an opaque
+# "getFieldOrder() does not provide enough names" error at first use.
+-keep class io.github.artcraftandroid.capcraft.core.** { *; }
+-keep interface io.github.artcraftandroid.capcraft.core.** { *; }
+-dontwarn io.github.artcraftandroid.capcraft.core.**
+
+# ---------------------------------------------------------------------------
 # Diagnostics
 # ---------------------------------------------------------------------------
 # Line numbers are the single most useful thing when reading a crash from a

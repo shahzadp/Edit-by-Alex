@@ -14,7 +14,9 @@ android {
 
     defaultConfig {
         applicationId = "com.alex.photoeditor"
-        minSdk = 24
+        // CapCraft's engine is a native library with JNA bindings; both
+        // require API 26. Older devices keep working, but without effects.
+        minSdk = 26
         targetSdk = 36
         versionCode = 3
         versionName = "1.2"
@@ -144,6 +146,11 @@ android {
         compose = true
     }
     packaging {
+        // JNA (used by UniFFI's Kotlin bindings) must find libjnidispatch
+        // as an extracted file; zipped native libs leave the catalogue empty.
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -178,6 +185,9 @@ dependencies {
 
     // Renders .svg images in the gallery viewer and grid.
     implementation(libs.androidsvg)
+
+    // UniFFI's generated Kotlin bindings call the native engine through JNA.
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
 
     testImplementation(libs.junit)
 }

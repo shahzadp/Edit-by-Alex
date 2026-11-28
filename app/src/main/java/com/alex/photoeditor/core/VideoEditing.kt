@@ -37,7 +37,17 @@ data class TimelineClip(
      * were saved before this field existed; -1 means "not positioned yet" and
      * is filled in sequentially when the draft loads.
      */
-    val timelineStartUs: Long = -1L
+    val timelineStartUs: Long = -1L,
+    /**
+     * CapCraft catalogue id of a video effect laid over this clip, when one
+     * is applied. Null means the clip renders through the existing native
+     * path. Old drafts omit it, so the default keeps them unchanged.
+     */
+    val effectId: String? = null,
+    /** The chosen look's intensity, on that catalogue entry's own scale. */
+    val effectIntensity: Float? = null,
+    /** Catalogue key of the parameter [effectIntensity] moves. */
+    val effectIntensityKey: String? = null
 ) {
     val durationUs: Long get() = (endUs - startUs).coerceAtLeast(0L)
 

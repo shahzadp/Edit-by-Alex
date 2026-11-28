@@ -11,6 +11,7 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.alex.photoeditor.engine.EngineRenderer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -114,6 +115,7 @@ object VideoTranscoder {
         // The stream-copy fast path always copies the source's embedded audio,
         // so it is only valid when original sound is kept and nothing replaces it.
         if (replacementAudio.isEmpty() && active.none { it.muted } &&
+            active.none { it.effectId != null } &&
             active.size == 1 && active.first().startUs <= 0L && first.durationUs > 0L &&
             active.first().endUs >= first.durationUs - 40_000L
         ) {
@@ -196,10 +198,14 @@ object VideoTranscoder {
             for (clip in active) {
                 val clipStartedAt = System.currentTimeMillis()
                 val clipRotation = if (sharedRotation) 0 else probes[clip.sourcePath]?.rotation ?: 0
-                val frames = encodeClip(
-                    context, clip, offsetUs, encoder, sink, packer, info, clipRotation,
-                    onFrame = ::frameDone
-                )
+                val frames = if (clip.effectId != null) {
+                    encodeEngineClip(context, clip, offsetUs, encoder, sink, packer, info, ::frameDone)
+                } else {
+                    encodeClip(
+                        context, clip, offsetUs, encoder, sink, packer, info, clipRotation,
+                        onFrame = ::frameDone
+                    )
+                }
                 if (frames == 0) {
                     throw IllegalStateException("One of the clips has no usable frames")
                 }
@@ -244,6 +250,47 @@ object VideoTranscoder {
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
         }
+    }
+
+    /**
+     * Renders one filtered clip through the CapCraft engine and pushes the
+     * resulting frames to the same encoder the native path uses. Preview and
+     * export therefore call the identical renderer for an effect, which is
+     * what makes them match frame for frame.
+     */
+    private fun encodeEngineClip(
+        context: Context,
+        clip: TimelineClip,
+        offsetUs: Long,
+        encoder: MediaCodec,
+        sink: Sink,
+        packer: FramePacker,
+        info: MediaCodec.BufferInfo,
+        onFrame: (Long) -> Unit,
+    ): Int {
+        val effect = clip.effectId ?: return 0
+        val app = context.applicationContext
+        EngineRenderer.init(app)
+        val fps = 30
+        val key = "export|${clip.id}|${clip.sourcePath}|${clip.startUs}|" +
+            "${clip.endUs}|$effect|${clip.effectIntensity}"
+        val session = EngineRenderer.sessionFor(
+            app, key, clip.sourcePath, clip.startUs, clip.durationUs, fps, effect,
+            clip.effectIntensityKey, clip.effectIntensity,
+        )
+        val frameUs = 1_000_000L / fps
+        var frames = 0
+        var t = 0L
+        while (t < clip.durationUs) {
+            val rgba = EngineRenderer.rgba(session, t, packer.width, packer.height)
+            packer.packRgba(rgba, packer.width, packer.height)
+            val timelineUs = offsetUs + t
+            onFrame(timelineUs)
+            feedEncoder(encoder, packer, timelineUs, sink, info)
+            frames++
+            t += frameUs
+        }
+        return frames
     }
 
     /** Decodes one source window and pushes it to the shared encoder. */
@@ -518,6 +565,52 @@ object VideoTranscoder {
         private var loggedGeometry = false
 
         val frameBytes: Int get() = yOut.size + cw * ch * 2
+        val width: Int get() = encW
+        val height: Int get() = encH
+
+        /**
+         * Fills the same output planes from an engine-rendered RGBA frame.
+         * CapCraft composites at the encoder's own size, so no scaling or
+         * letterboxing is needed here — only the colour conversion to I420.
+         */
+        fun packRgba(rgba: ByteArray, width: Int, height: Int) {
+            if (width != encW || height != encH || rgba.size < encW * encH * 4) return
+            var p = 0
+            for (y in 0 until encH) {
+                val row = y * encW
+                for (x in 0 until encW) {
+                    val r = rgba[p].toInt() and 0xff
+                    val g = rgba[p + 1].toInt() and 0xff
+                    val b = rgba[p + 2].toInt() and 0xff
+                    p += 4
+                    yOut[row + x] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16)
+                        .coerceIn(0, 255).toByte()
+                }
+            }
+            for (y in 0 until ch) {
+                for (x in 0 until cw) {
+                    var r = 0
+                    var g = 0
+                    var b = 0
+                    repeat(2) { dy ->
+                        repeat(2) { dx ->
+                            val q = ((y * 2 + dy) * encW + x * 2 + dx) * 4
+                            r += rgba[q].toInt() and 0xff
+                            g += rgba[q + 1].toInt() and 0xff
+                            b += rgba[q + 2].toInt() and 0xff
+                        }
+                    }
+                    r = (r + 2) shr 2
+                    g = (g + 2) shr 2
+                    b = (b + 2) shr 2
+                    val at = y * cw + x
+                    uOut[at] = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128)
+                        .coerceIn(0, 255).toByte()
+                    vOut[at] = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128)
+                        .coerceIn(0, 255).toByte()
+                }
+            }
+        }
 
         fun pack(image: Image, rotation: Int) {
             val iw = image.width

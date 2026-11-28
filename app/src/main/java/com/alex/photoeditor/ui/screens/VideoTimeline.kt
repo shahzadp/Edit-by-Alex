@@ -1,9 +1,13 @@
 package com.alex.photoeditor.ui.screens
 
+import androidx.compose.animation.core.AnimationState
+import androidx.compose.animation.core.animateDecay
+import androidx.compose.animation.core.exponentialDecay
+import com.alex.photoeditor.ui.capcraft.CapPalette
+import com.alex.photoeditor.ui.capcraft.CapType
+
 import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -26,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.VideoFile
@@ -43,6 +48,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,15 +59,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.alex.photoeditor.core.Filmstrip
 import com.alex.photoeditor.core.TimelineClip
 import com.alex.photoeditor.ui.components.NamedActionIconButton
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -76,11 +88,9 @@ private val GUTTER_WIDTH: Dp = 30.dp
 /** Short margin before 0:00: the first clip starts at the playhead. */
 private val LEAD_IN: Dp = 24.dp
 
-private const val MIN_ZOOM = 6f
+private const val MIN_ZOOM = 2f
 private const val MAX_ZOOM = 200f
 private const val DEFAULT_ZOOM = 12f
-private const val FRAME_INTERVAL_US = 5_000_000L
-private const val MAX_STRIP_FRAMES = 12
 
 /**
  * CapCut-style timeline: the playhead sits close to the left edge and the
@@ -113,7 +123,9 @@ fun ExtendedTimeline(
     // dp per second: bigger means zoomed in.
     var zoom by remember { mutableStateOf(DEFAULT_ZOOM) }
     val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    var flingJob by remember { mutableStateOf<Job?>(null) }
 
     val currentZoom = rememberUpdatedState(zoom)
     val currentPlayhead = rememberUpdatedState(playheadUs)
@@ -122,7 +134,7 @@ fun ExtendedTimeline(
     val currentOnScrubEnd = rememberUpdatedState(onScrubEnd)
 
     // Playback scrolls are programmatic. Scrubbing is driven ONLY by explicit
-    // touch gestures (see onPan below), never inferred from scroll changes —
+    // touch gestures (see onPan below), never inferred from scroll changes â€”
     // inferring it used to pause playback as soon as preview started.
     fun follow(us: Long) {
         val target = (us / 1_000_000f * currentZoom.value * density.density)
@@ -154,7 +166,7 @@ fun ExtendedTimeline(
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxWidth()
-            .background(MaterialTheme.colorScheme.surface)
+            .background(CapPalette.Timeline)
             .padding(horizontal = 8.dp, vertical = 2.dp)
     ) {
         Column {
@@ -166,13 +178,13 @@ fun ExtendedTimeline(
             ) {
                 Text(
                     formatClock(playheadUs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
+                    style = CapType.Tiny,
+                    color = CapPalette.Accent
                 )
                 Text(
                     " / " + formatClock(totalUs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    style = CapType.Tiny,
+                    color = CapPalette.TextSecondary
                 )
                 Spacer(Modifier.weight(1f))
                 NamedActionIconButton(
@@ -194,13 +206,13 @@ fun ExtendedTimeline(
                     icon = Icons.Filled.Link,
                     onClick = onStitch,
                     enabled = canStitch && !isStitching,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = CapPalette.Accent,
                     size = 36.dp,
                     contentDescription = "Stitch clips"
                 )
                 if (isStitching) {
                     CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
+                        color = CapPalette.Accent,
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp
                     )
@@ -222,6 +234,10 @@ fun ExtendedTimeline(
                             ROW_GAP + AUDIO_ROW_HEIGHT
                     )
                 ) {
+                    var trimLockId by remember { mutableStateOf<String?>(null) }
+                    /** Live tail-trim delta while the white grip is held. */
+                    var liveTrimPx by remember { mutableStateOf(0f) }
+
                     // Trailing space lets the last frame reach the playhead.
                     val contentWidth = maxWidth + naturalWidth
 
@@ -254,6 +270,8 @@ fun ExtendedTimeline(
                                 leftPad = LEAD_IN,
                                 zoom = zoom,
                                 selectedId = selectedClipId,
+                                trimLockedId = trimLockId,
+                                liveTailPx = liveTrimPx,
                                 onMove = onMoveVideo,
                                 onTrim = onTrimVideo
                             )
@@ -263,6 +281,8 @@ fun ExtendedTimeline(
                                 leftPad = LEAD_IN,
                                 zoom = zoom,
                                 selectedId = selectedClipId,
+                                trimLockedId = trimLockId,
+                                liveTailPx = liveTrimPx,
                                 onMove = onMoveAudio,
                                 onTrim = onTrimAudio
                             )
@@ -276,21 +296,21 @@ fun ExtendedTimeline(
                             .offset(x = LEAD_IN)
                             .width(2.dp)
                             .fillMaxHeight()
-                            .background(MaterialTheme.colorScheme.primary)
+                            .background(CapPalette.Accent)
                     )
                     Box(
                         modifier = Modifier
                             .offset(x = LEAD_IN - 18.dp, y = (-2).dp)
                             .background(
-                                MaterialTheme.colorScheme.primary,
+                                CapPalette.Accent,
                                 RoundedCornerShape(3.dp)
                             )
                             .padding(horizontal = 4.dp)
                     ) {
                         Text(
                             formatClock(playheadUs),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimary
+                            style = CapType.Tiny,
+                            color = CapPalette.OnAccent
                         )
                     }
 
@@ -332,16 +352,45 @@ fun ExtendedTimeline(
                         selectAt(x, y)
                     }
 
+                    // The trim handles are children of the strip, but this
+                    // full-size detector normally owns every gesture. Let a
+                    // press inside either handle through untouched, the way
+                    // CapCraft's single canvas switches mode by hit-testing.
+                    // The edge under a point, as (clipId, isHead), using the
+                    // same 14dp zones CapCraft hit-tests on its canvas.
+                    val trimHandleAt = { pos: androidx.compose.ui.geometry.Offset ->
+                        val clip = (videoClips + audioClips)
+                            .firstOrNull { it.id == selectedClipId }
+                        if (clip == null) {
+                            null
+                        } else {
+                            val xStart = with(density) { LEAD_IN.toPx() } +
+                                clip.effectiveTimelineStartUs / 1_000_000f *
+                                zoom * density.density - scroll.value
+                            val xEnd = xStart + clip.durationUs / 1_000_000f *
+                                zoom * density.density
+                            val half = with(density) { 14.dp.toPx() }
+                            val videoTop = with(density) { (RULER_HEIGHT + ROW_GAP).toPx() }
+                            val videoBottom = videoTop + with(density) { VIDEO_ROW_HEIGHT.toPx() }
+                            val audioTop = videoBottom + with(density) { ROW_GAP.toPx() }
+                            val audioBottom = audioTop + with(density) { AUDIO_ROW_HEIGHT.toPx() }
+                            val inRow = pos.y in videoTop..videoBottom || pos.y in audioTop..audioBottom
+                            // Tail only: trimming from the head of a clip is
+                            // disabled; the single grip trims the end.
+                            val nearEnd = kotlin.math.abs(pos.x - xEnd) <= half
+                            if (inRow && nearEnd) clip.id to false else null
+                        }
+                    }
                     // One finger pans (that is scrubbing), two fingers zoom.
                     Box(
                         modifier = Modifier.fillMaxSize().pointerInput(Unit) {
                             detectTimelineGestures(
-                                onZoom = { factor ->
-                                    val next = zoom * factor
-                                    zoom = if (next.isNaN() || next <= 0f) {
+                                currentZoom = { currentZoom.value },
+                                onZoom = { absolute ->
+                                    zoom = if (absolute.isNaN() || absolute <= 0f) {
                                         DEFAULT_ZOOM
                                     } else {
-                                        next.coerceIn(MIN_ZOOM, MAX_ZOOM)
+                                        absolute.coerceIn(MIN_ZOOM, MAX_ZOOM)
                                     }
                                 },
                                 onPan = { delta ->
@@ -349,10 +398,131 @@ fun ExtendedTimeline(
                                     currentOnScrub.value(timeAt(scroll.value))
                                 },
                                 onPanEnd = { currentOnScrubEnd.value() },
-                                onTap = { x, y -> currentSelectAt.value(x, y) }
+                                onTap = { x, y -> currentSelectAt.value(x, y) },
+                                onGestureStart = {
+                                    flingJob?.cancel()
+                                    flingJob = null
+                                },
+                                onFling = { velocity ->
+                                    flingJob = scope.launch {
+                                        var last = 0f
+                                        AnimationState(0f, -velocity).animateDecay(
+                                            exponentialDecay(frictionMultiplier = 1.6f)
+                                        ) {
+                                            val delta = value - last
+                                            last = value
+                                            // No magnetic pull at the ends:
+                                            // stop the glide when it reaches a
+                                            // boundary instead of grinding there.
+                                            val next = scroll.value + delta
+                                            if (next < 0f || next > scroll.maxValue) {
+                                                flingJob?.cancel()
+                                                return@animateDecay
+                                            }
+                                            scroll.dispatchRawDelta(delta)
+                                            currentOnScrub.value(timeAt(scroll.value))
+                                        }
+                                        currentOnScrubEnd.value()
+                                        flingJob = null
+                                    }
+                                },
+                                ignoreAt = { trimHandleAt(it) != null }
                             )
                         }
                     )
+
+                    // CapCraft draws its grips on the timeline canvas, not
+                    // inside the clipped clip: solid white, full row height,
+                    // with the tail tab sitting outside the strip.
+                    val selected = (videoClips + audioClips)
+                        .firstOrNull { it.id == selectedClipId }
+                    if (selected != null) {
+                        val xStart = with(density) { LEAD_IN.toPx() } +
+                            selected.effectiveTimelineStartUs / 1_000_000f *
+                            zoom * density.density - scroll.value
+                        val xEnd = xStart + selected.durationUs / 1_000_000f *
+                            zoom * density.density
+                        val videoRow = videoClips.any { it.id == selected.id }
+                        val rowTop = RULER_HEIGHT + ROW_GAP +
+                            if (videoRow) 0.dp else VIDEO_ROW_HEIGHT + ROW_GAP
+                        val rowH = if (videoRow) VIDEO_ROW_HEIGHT else AUDIO_ROW_HEIGHT
+
+                        fun commitTrim(movedPx: Float) {
+                            val delta = pxToUs(movedPx, density, zoom)
+                                .coerceAtLeast(100_000L - selected.durationUs)
+                            if (delta == 0L) return
+                            if (videoRow) onTrimVideo(selected.id, false, delta)
+                            else onTrimAudio(selected.id, false, delta)
+                        }
+
+                        @Composable
+                        fun Grip(x: Float) {
+                            val shownX = x + liveTrimPx
+                            Box(
+                                Modifier
+                                    .offset(x = with(density) { shownX.toDp() } - 7.dp, y = rowTop)
+                                    .width(14.dp)
+                                    .height(rowH)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(Color.White)
+                                    .pointerInput(selected.id) {
+                                        var moved = 0f
+                                        // The grip can never show a clip shorter
+                                        // than the engine's minimum length.
+                                        val minPx = (100_000L - selected.durationUs) /
+                                            1_000_000f * zoom * density.density
+                                        detectDragGestures(
+                                            onDragStart = { trimLockId = selected.id },
+                                            onDrag = { change, amount ->
+                                                moved = (moved + amount.x).coerceAtLeast(minPx)
+                                                liveTrimPx = moved
+                                                change.consume()
+                                            },
+                                            onDragEnd = {
+                                                commitTrim(moved)
+                                                trimLockId = null
+                                                liveTrimPx = 0f
+                                            },
+                                            onDragCancel = {
+                                                trimLockId = null
+                                                liveTrimPx = 0f
+                                            },
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Filled.ArrowBack,
+                                    contentDescription = "Trim end",
+                                    tint = Color.Black,
+                                    modifier = Modifier.size(10.dp),
+                                )
+                                // CapCraft's live duration tag above the grip.
+                                if (liveTrimPx != 0f) {
+                                    Box(
+                                        Modifier
+                                            .align(Alignment.TopCenter)
+                                            .offset(y = (-18).dp)
+                                            .clip(RoundedCornerShape(3.dp))
+                                            .background(Color.Black)
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            formatClock(
+                                                selected.durationUs +
+                                                    pxToUs(liveTrimPx, density, zoom)
+                                            ),
+                                            style = CapType.Tiny,
+                                            color = Color.White,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+
+                        Grip(xEnd)
+                    }
                 }
             }
         }
@@ -363,8 +533,8 @@ fun ExtendedTimeline(
 private fun TrackLabel(text: String, height: Dp) {
     Text(
         text,
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = CapType.Tiny,
+        color = CapPalette.TextSecondary,
         modifier = Modifier.height(height).padding(top = 2.dp)
     )
 }
@@ -383,7 +553,7 @@ private fun TimelineScale(
             .fillMaxWidth()
             .height(RULER_HEIGHT)
             .clip(RoundedCornerShape(4.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .background(CapPalette.HintRow)
             .pointerInput(leftPad, totalUs, zoom) {
                 detectTapGestures { pos ->
                     val local = pos.x - with(density) { leftPad.toPx() }
@@ -393,7 +563,7 @@ private fun TimelineScale(
                 }
             }
     ) {
-        val tickColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+        val tickColor = CapPalette.TextSecondary.copy(alpha = 0.45f)
         Canvas(modifier = Modifier.fillMaxSize()) {
             val stepSeconds = when {
                 zoom >= 90f -> 1
@@ -425,6 +595,8 @@ private fun VideoRow(
     leftPad: Dp,
     zoom: Float,
     selectedId: String?,
+    trimLockedId: String? = null,
+    liveTailPx: Float = 0f,
     onMove: (String, Long) -> Unit,
     onTrim: (String, Boolean, Long) -> Unit
 ) {
@@ -434,89 +606,150 @@ private fun VideoRow(
             .fillMaxWidth()
             .height(VIDEO_ROW_HEIGHT)
             .clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .background(CapPalette.HintRow)
     ) {
         if (clips.isEmpty()) {
             Text(
                 "No video",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = CapType.Tiny,
+                color = CapPalette.TextSecondary,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
         clips.forEach { clip ->
             key(clip.id) {
-                val baseX = leftPad +
-                    (clip.effectiveTimelineStartUs / 1_000_000f * zoom).dp
                 val fullWidth = (clip.durationUs / 1_000_000f * zoom).dp
                 var dragPx by remember(clip.id) { mutableFloatStateOf(0f) }
+                var leftTrimPx by remember(clip.id) { mutableFloatStateOf(0f) }
                 var rightTrimPx by remember(clip.id) { mutableFloatStateOf(0f) }
+                // CapCraft routes one gesture to either a move or a trim by
+                // where it starts. The handle sets this so the clip's own drag
+                // cannot move the clip while its edge is being pulled.
+                var trimming by remember(clip.id) { mutableStateOf(false) }
                 val dragDp = with(density) { dragPx.toDp() }
-                val visibleWidth = (fullWidth - with(density) { rightTrimPx.toDp() })
+                val leftTrimDp = with(density) { leftTrimPx.toDp() }
+                val visibleWidth = (fullWidth -
+                    with(density) { (leftTrimPx + rightTrimPx).toDp() } +
+                    with(density) { liveTailPx.toDp() })
                     .coerceAtLeast(16.dp)
 
                 Box(
                     modifier = Modifier
-                        .offset(x = baseX + dragDp)
+                        .offset(x = leftPad +
+                            (clip.effectiveTimelineStartUs / 1_000_000f * zoom).dp +
+                            dragDp + leftTrimDp)
                         .width(visibleWidth)
                         .height(VIDEO_ROW_HEIGHT)
                         .clip(RoundedCornerShape(4.dp))
                         .border(
                             width = if (clip.id == selectedId) 2.dp else 1.dp,
                             color = if (clip.id == selectedId) {
-                                MaterialTheme.colorScheme.primary
+                                CapPalette.Accent
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                CapPalette.TextSecondary.copy(alpha = 0.5f)
                             }
                         )
                         .pointerInput(clip.id, zoom) {
                             detectDragGestures(
                                 onDragEnd = {
-                                    val deltaUs = pxToUs(dragPx, density, zoom)
-                                    dragPx = 0f
-                                    if (deltaUs != 0L) {
-                                        onMove(clip.id, clip.effectiveTimelineStartUs + deltaUs)
+                                    if (!trimming && trimLockedId != clip.id) {
+                                        val deltaUs = pxToUs(dragPx, density, zoom)
+                                        dragPx = 0f
+                                        if (deltaUs != 0L) {
+                                            onMove(clip.id, clip.effectiveTimelineStartUs + deltaUs)
+                                        }
                                     }
                                 },
                                 onDrag = { change, amount ->
-                                    dragPx += amount.x
-                                    change.consume()
+                                    if (trimming || trimLockedId == clip.id) {
+                                        change.consume()
+                                    } else {
+                                        dragPx += amount.x
+                                        change.consume()
+                                    }
                                 }
                             )
                         }
                 ) {
-                    // One frame per second, drawn at its real position along
-                    // the strip, so the filmstrip matches the preview time.
-                    val frames by produceState<List<Bitmap>>(
-                        initialValue = emptyList(),
+                    // CapCraft's filmstrip: one bitmap of `tiles` frames, built
+                    // by seeking to each tile's keyframe, so the whole strip
+                    // arrives in one go a fraction of a second after the clip
+                    // appears. Quantised tile counts keep a pinch from
+                    // rebuilding the strip on every pixel of zoom.
+                    val stripHeightPx = with(density) { VIDEO_ROW_HEIGHT.toPx() }.roundToInt()
+                    val needed = (visibleWidth / 48.dp).toInt().coerceAtLeast(1)
+                    val tileCount = when {
+                        needed <= 4 -> 4
+                        needed <= 8 -> 8
+                        needed <= 16 -> 16
+                        else -> 32
+                    }
+                    val strip by produceState<Bitmap?>(
+                        initialValue = null,
                         clip.sourcePath,
                         clip.startUs,
-                        clip.endUs
+                        clip.endUs,
+                        tileCount,
+                        stripHeightPx
                     ) {
                         value = withContext(Dispatchers.IO) {
-                            framesAt(clip, FRAME_INTERVAL_US, MAX_STRIP_FRAMES)
+                            Filmstrip.strip(
+                                clip.sourcePath,
+                                clip.startUs,
+                                clip.endUs,
+                                tileCount,
+                                stripHeightPx
+                            )
                         }
                     }
-                    if (frames.isNotEmpty()) {
-                        val stepDp = (FRAME_INTERVAL_US / 1_000_000f * zoom).dp
-                        frames.forEachIndexed { index, bitmap ->
-                            Image(
-                                bitmap.asImageBitmap(),
-                                null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .offset(x = stepDp * index)
-                                    .width(stepDp)
-                                    .fillMaxHeight()
-                            )
+                    val stripBitmap = strip
+                    if (stripBitmap != null) {
+                        val image = stripBitmap.asImageBitmap()
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val srcTileW = image.width.toFloat() / tileCount
+                            val srcTileH = image.height.toFloat()
+                            val destW = size.width / tileCount
+                            val destH = size.height
+                            // Crop each tile to fill instead of stretching it.
+                            val destAspect = destW / destH
+                            val srcAspect = srcTileW / srcTileH
+                            val cropW: Float
+                            val cropH: Float
+                            if (srcAspect > destAspect) {
+                                cropW = srcTileH * destAspect
+                                cropH = srcTileH
+                            } else {
+                                cropW = srcTileW
+                                cropH = srcTileW / destAspect
+                            }
+                            val offX = (srcTileW - cropW) / 2f
+                            val offY = (srcTileH - cropH) / 2f
+                            for (i in 0 until tileCount) {
+                                drawImage(
+                                    image,
+                                    srcOffset = IntOffset(
+                                        (i * srcTileW + offX).roundToInt(),
+                                        offY.roundToInt()
+                                    ),
+                                    srcSize = IntSize(
+                                        cropW.roundToInt().coerceAtLeast(1),
+                                        cropH.roundToInt().coerceAtLeast(1)
+                                    ),
+                                    dstOffset = IntOffset((i * destW).roundToInt(), 0),
+                                    dstSize = IntSize(
+                                        destW.roundToInt().coerceAtLeast(1),
+                                        destH.roundToInt().coerceAtLeast(1)
+                                    )
+                                )
+                            }
                         }
                     } else {
                         Box(Modifier.fillMaxSize()
-                            .background(MaterialTheme.colorScheme.surfaceVariant))
+                            .background(CapPalette.OverlayClip))
                     }
                     Text(
                         formatClock(clip.durationUs),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = CapType.Tiny,
                         color = Color.White,
                         maxLines = 1,
                         modifier = Modifier
@@ -541,36 +774,12 @@ private fun VideoRow(
                             else Icons.Filled.VolumeUp,
                             contentDescription = if (clip.muted) "Muted clip"
                             else "Clip with sound",
-                            tint = if (clip.muted) MaterialTheme.colorScheme.error else Color.White,
+                            tint = if (clip.muted) CapPalette.Danger else Color.White,
                             modifier = Modifier.size(14.dp)
                         )
                     }
 
-                    // Right-edge trim: drag left to shorten this clip.
-                    if (visibleWidth > 36.dp) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .width(16.dp)
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                                .pointerInput(clip.id, zoom) {
-                                    detectDragGestures(
-                                        onDragEnd = {
-                                            val deltaUs = pxToUs(rightTrimPx, density, zoom)
-                                            rightTrimPx = 0f
-                                            if (deltaUs != 0L) {
-                                                onTrim(clip.id, false, deltaUs)
-                                            }
-                                        },
-                                        onDrag = { change, amount ->
-                                            rightTrimPx += amount.x
-                                            change.consume()
-                                        }
-                                    )
-                                }
-                        )
-                    }
+
                 }
             }
         }
@@ -583,6 +792,8 @@ private fun AudioRow(
     leftPad: Dp,
     zoom: Float,
     selectedId: String?,
+    trimLockedId: String? = null,
+    liveTailPx: Float = 0f,
     onMove: (String, Long) -> Unit,
     onTrim: (String, Boolean, Long) -> Unit
 ) {
@@ -592,13 +803,13 @@ private fun AudioRow(
             .fillMaxWidth()
             .height(AUDIO_ROW_HEIGHT)
             .clip(RoundedCornerShape(6.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+            .background(CapPalette.HintRow)
     ) {
         if (clips.isEmpty()) {
             Text(
                 "No audio",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = CapType.Tiny,
+                color = CapPalette.TextSecondary,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
@@ -610,10 +821,12 @@ private fun AudioRow(
                 var dragPx by remember(clip.id) { mutableFloatStateOf(0f) }
                 var leftTrimPx by remember(clip.id) { mutableFloatStateOf(0f) }
                 var rightTrimPx by remember(clip.id) { mutableFloatStateOf(0f) }
+                var trimming by remember(clip.id) { mutableStateOf(false) }
                 val dragDp = with(density) { dragPx.toDp() }
                 val visibleWidth = (
                     fullWidth - with(density) { leftTrimPx.toDp() } -
-                        with(density) { rightTrimPx.toDp() }
+                        with(density) { rightTrimPx.toDp() } +
+                        with(density) { liveTailPx.toDp() }
                     ).coerceAtLeast(16.dp)
 
                 Box(
@@ -622,31 +835,37 @@ private fun AudioRow(
                         .width(visibleWidth)
                         .height(AUDIO_ROW_HEIGHT - 4.dp)
                         .clip(RoundedCornerShape(4.dp))
-                        .background(MaterialTheme.colorScheme.tertiaryContainer)
+                        .background(CapPalette.HintRow)
                         .border(
                             width = if (clip.id == selectedId) 2.dp else 1.dp,
                             color = if (clip.id == selectedId) {
-                                MaterialTheme.colorScheme.primary
+                                CapPalette.Accent
                             } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                CapPalette.TextSecondary.copy(alpha = 0.5f)
                             },
                             shape = RoundedCornerShape(4.dp)
                         )
                         .pointerInput(clip.id, zoom) {
                             detectDragGestures(
                                 onDragEnd = {
-                                    val deltaUs = pxToUs(dragPx, density, zoom)
-                                    dragPx = 0f
-                                    if (deltaUs != 0L) {
-                                        onMove(
-                                            clip.id,
-                                            clip.effectiveTimelineStartUs + deltaUs
-                                        )
+                                    if (!trimming && trimLockedId != clip.id) {
+                                        val deltaUs = pxToUs(dragPx, density, zoom)
+                                        dragPx = 0f
+                                        if (deltaUs != 0L) {
+                                            onMove(
+                                                clip.id,
+                                                clip.effectiveTimelineStartUs + deltaUs
+                                            )
+                                        }
                                     }
                                 },
                                 onDrag = { change, amount ->
-                                    dragPx += amount.x
-                                    change.consume()
+                                    if (trimming || trimLockedId == clip.id) {
+                                        change.consume()
+                                    } else {
+                                        dragPx += amount.x
+                                        change.consume()
+                                    }
                                 }
                             )
                         },
@@ -655,52 +874,11 @@ private fun AudioRow(
                     Icon(
                         Icons.Filled.AudioFile,
                         null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        tint = CapPalette.DockText,
                         modifier = Modifier.size(16.dp)
                     )
 
-                    if (fullWidth > 40.dp) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .width(14.dp)
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                                .pointerInput(clip.id, zoom) {
-                                    detectDragGestures(
-                                        onDragEnd = {
-                                            val deltaUs = pxToUs(leftTrimPx, density, zoom)
-                                            leftTrimPx = 0f
-                                            if (deltaUs != 0L) onTrim(clip.id, true, deltaUs)
-                                        },
-                                        onDrag = { change, amount ->
-                                            leftTrimPx += amount.x
-                                            change.consume()
-                                        }
-                                    )
-                                }
-                        )
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.CenterEnd)
-                                .width(14.dp)
-                                .fillMaxHeight()
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
-                                .pointerInput(clip.id, zoom) {
-                                    detectDragGestures(
-                                        onDragEnd = {
-                                            val deltaUs = pxToUs(rightTrimPx, density, zoom)
-                                            rightTrimPx = 0f
-                                            if (deltaUs != 0L) onTrim(clip.id, false, deltaUs)
-                                        },
-                                        onDrag = { change, amount ->
-                                            rightTrimPx += amount.x
-                                            change.consume()
-                                        }
-                                    )
-                                }
-                        )
-                    }
+
                 }
             }
         }
@@ -714,20 +892,27 @@ private fun AudioRow(
  * - one finger that no clip consumed pans the timeline (scrubbing).
  */
 private suspend fun PointerInputScope.detectTimelineGestures(
+    currentZoom: () -> Float,
     onZoom: (Float) -> Unit,
     onPan: (Float) -> Unit,
     onPanEnd: () -> Unit,
-    onTap: (Float, Float) -> Unit
+    onTap: (Float, Float) -> Unit,
+    onFling: (Float) -> Unit,
+    onGestureStart: () -> Unit,
+    /** True when the press landed on a selected clip's white trim grip. */
+    ignoreAt: (androidx.compose.ui.geometry.Offset) -> Boolean
 ) {
     awaitPointerEventScope {
-        var previousDistance = 0f
+        val tracker = VelocityTracker()
+        var pinchSpan = 0f
+        var pinchZoom = 1f
         var lastX = 0f
         var lastY = 0f
         var downX = 0f
         var panning = false
         var tracking = false
         // Fingers used for a pinch are not allowed to turn into a scrub when
-        // the other finger lifts — that would pause playback unexpectedly.
+        // the other finger lifts â€” that would pause playback unexpectedly.
         val pinchedIds = mutableSetOf<Long>()
         while (true) {
             // Final pass: clips have already had their chance to consume.
@@ -738,16 +923,21 @@ private suspend fun PointerInputScope.detectTimelineGestures(
                     val first = pointers[0].position
                     val second = pointers[1].position
                     val distance = hypot(first.x - second.x, first.y - second.y)
-                    if (previousDistance > 0f && distance > 0f) {
-                        onZoom(distance / previousDistance)
+                    // CapCraft: zoom is anchored to the span and zoom at the
+                    // start of the pinch, not accumulated per event.
+                    if (pinchSpan == 0f) {
+                        pinchSpan = distance
+                        pinchZoom = currentZoom()
                     }
-                    previousDistance = distance
+                    if (pinchSpan > 0f && distance > 0f) {
+                        onZoom(pinchZoom * distance / pinchSpan)
+                    }
                     pointers.forEach { pinchedIds.add(it.id.value) }
                     tracking = false
                     panning = false
                 }
                 pointers.size == 1 -> {
-                    previousDistance = 0f
+                    pinchSpan = 0f
                     val change = pointers[0]
                     val x = change.position.x
                     lastY = change.position.y
@@ -758,12 +948,23 @@ private suspend fun PointerInputScope.detectTimelineGestures(
                         lastX = x
                         lastY = change.position.y
                     } else if (!tracking) {
-                        tracking = true
-                        panning = false
-                        downX = x
-                        lastX = x
-                        lastY = change.position.y
+                        // The white grip owns this gesture; the timeline must
+                        // not start a scrub or tap underneath it.
+                        if (ignoreAt(change.position)) {
+                            lastX = x
+                            lastY = change.position.y
+                        } else {
+                            tracking = true
+                            panning = false
+                            onGestureStart()
+                            tracker.resetTracking()
+                            tracker.addPointerInputChange(change)
+                            downX = x
+                            lastX = x
+                            lastY = change.position.y
+                        }
                     } else {
+                        tracker.addPointerInputChange(change)
                         val dx = x - lastX
                         // Touch slop: a small movement is a tap, not a drag.
                         // Without this, every clip tap gets cancelled.
@@ -784,10 +985,18 @@ private suspend fun PointerInputScope.detectTimelineGestures(
                     }
                 }
                 else -> {
-                    previousDistance = 0f
+                    pinchSpan = 0f
                     pinchedIds.clear()
-                    if (panning) onPanEnd()
-                    else if (tracking) onTap(lastX, lastY)
+                    if (panning) {
+                        onPanEnd()
+                        // CapCraft-style gravity: let go of a moving playhead
+                        // and it keeps sliding for a moment.
+                        val velocity = tracker.calculateVelocity().x
+                        if (kotlin.math.abs(velocity) > 300f) onFling(velocity)
+                    } else if (tracking) {
+                        onTap(lastX, lastY)
+                    }
+                    tracker.resetTracking()
                     panning = false
                     tracking = false
                 }
@@ -799,35 +1008,6 @@ private suspend fun PointerInputScope.detectTimelineGestures(
 private fun pxToUs(px: Float, density: Density, zoom: Float): Long =
     if (zoom <= 0f) 0L
     else (px / density.density / zoom * 1_000_000f).roundToInt().toLong()
-
-/** Samples the clip at its own source times so each strip frame matches what the preview shows there. */
-private fun framesAt(clip: TimelineClip, intervalUs: Long, maxFrames: Int): List<Bitmap> {
-    val retriever = MediaMetadataRetriever()
-    val frames = mutableListOf<Bitmap>()
-    return try {
-        retriever.setDataSource(clip.sourcePath)
-        val count = minOf(
-            maxFrames,
-            ((clip.durationUs + intervalUs - 1) / intervalUs).toInt().coerceAtLeast(1)
-        )
-        for (i in 0 until count) {
-            val at = (clip.startUs + i * intervalUs).coerceAtMost(clip.endUs - 1L)
-            val frame = retriever.getFrameAtTime(at, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: continue
-            val height = 64
-            val width = (height.toFloat() * frame.width / frame.height)
-                .roundToInt().coerceAtLeast(1)
-            val thumb = Bitmap.createScaledBitmap(frame, width, height, true)
-            if (thumb !== frame) frame.recycle()
-            frames.add(thumb)
-        }
-        frames
-    } catch (_: Throwable) {
-        frames
-    } finally {
-        retriever.release()
-    }
-}
 
 private fun formatClock(us: Long): String {
     val total = (us.coerceAtLeast(0) / 1_000_000L).toInt()

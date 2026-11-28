@@ -273,7 +273,11 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         val durationUs: Long,
         val muted: Boolean = false,
         /** Where this clip begins on the timeline, in microseconds. */
-        val timelineStartUs: Long = 0L
+        val timelineStartUs: Long = 0L,
+        /** Engine catalogue id when this clip renders through CapCraft. */
+        val effectId: String? = null,
+        val effectIntensity: Float? = null,
+        val effectIntensityKey: String? = null
     )
 
     /**
@@ -286,55 +290,22 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
     var isPreparingPreview by mutableStateOf(false)
         private set
 
-    /** Background scrub-copy preparation, shown as a brief loading screen. */
-    sealed class ScrubPrepState {
-        object Idle : ScrubPrepState()
-        data class Preparing(val percent: Int) : ScrubPrepState()
-        object Ready : ScrubPrepState()
-    }
-
-    var scrubPrep by mutableStateOf<ScrubPrepState>(ScrubPrepState.Idle)
-        private set
     private val scrubBuilding = mutableSetOf<String>()
 
     /**
      * Starts (or adopts) the scrub copy for a source file at import time.
-     *
-     * TODO (next session): short videos currently show the full-screen loading
-     * for about as long as long videos. The sparse-pass target and frame decode
-     * cadence should scale with duration so short clips finish almost instantly.
+     * No UI waits for this: the copy is used as soon as its frames exist and
+     * keeps filling in the background. This is the component that makes
+     * scrubbing buttery — do not gate the editor on it.
      */
     fun ensureScrubCopy(path: String, durationUs: Long) {
         if (durationUs <= 0L || path in scrubBuilding) return
         val app = getApplication<Application>()
-        if (ScrubCopy.existing(app, path, durationUs) != null) {
-            scrubPrep = ScrubPrepState.Ready
-            return
-        }
+        if (ScrubCopy.existing(app, path, durationUs) != null) return
         scrubBuilding.add(path)
-        scrubPrep = ScrubPrepState.Preparing(0)
         viewModelScope.launch(Dispatchers.IO) {
-            var announced = false
-            val result = ScrubCopy.build(app, path, durationUs) { written, total ->
-                withContext(Dispatchers.Main) {
-                    // Announce completion only once; further refinement of the
-                    // copy must never re-show or flicker the loading screen.
-                    if (announced) return@withContext
-                    val target = (total + 3) / 4
-                    val percent = (written * 100 / target.coerceAtLeast(1))
-                        .coerceIn(0, 100)
-                    if (percent >= 100) {
-                        announced = true
-                        scrubPrep = ScrubPrepState.Ready
-                    } else {
-                        scrubPrep = ScrubPrepState.Preparing(percent)
-                    }
-                }
-            }
+            runCatching { ScrubCopy.build(app, path, durationUs) }
             scrubBuilding.remove(path)
-            if (result == null && !announced) withContext(Dispatchers.Main) {
-                if (scrubPrep is ScrubPrepState.Preparing) scrubPrep = ScrubPrepState.Idle
-            }
         }
     }
 
@@ -461,7 +432,10 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
                 startUs = it.startUs,
                 durationUs = it.durationUs,
                 muted = it.muted,
-                timelineStartUs = it.effectiveTimelineStartUs
+                timelineStartUs = it.effectiveTimelineStartUs,
+                effectId = it.effectId,
+                effectIntensity = it.effectIntensity,
+                effectIntensityKey = it.effectIntensityKey
             )
         }
         isPreparingPreview = false
@@ -686,6 +660,29 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
         pushVideoHistory()
         videoClips = videoClips.map {
             if (it.id == id) it.copy(muted = !it.muted) else it
+        }
+        rebuildPreview()
+    }
+
+    /**
+     * Applies or clears a CapCraft catalogue effect on one video clip.
+     * Passing null returns the clip to the native renderer.
+     */
+    fun setClipEffect(
+        id: String,
+        effectId: String?,
+        intensity: Float? = null,
+        intensityKey: String? = null,
+    ) {
+        pushVideoHistory()
+        videoClips = videoClips.map {
+            if (it.id == id) {
+                it.copy(
+                    effectId = effectId,
+                    effectIntensity = intensity,
+                    effectIntensityKey = intensityKey,
+                )
+            } else it
         }
         rebuildPreview()
     }

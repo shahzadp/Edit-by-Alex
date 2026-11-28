@@ -15,6 +15,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -68,6 +71,7 @@ import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
+import androidx.compose.material3.Slider
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.AlertDialog
@@ -89,15 +93,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -108,6 +116,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.alex.photoeditor.engine.EngineRenderer
+import com.alex.photoeditor.ui.capcraft.CapChoiceGrid
+import com.alex.photoeditor.ui.capcraft.CapGridTile
+import com.alex.photoeditor.ui.capcraft.CapPalette
+import com.alex.photoeditor.ui.capcraft.CapTileImage
+import com.alex.photoeditor.ui.capcraft.CapTilePlaceholder
+import com.alex.photoeditor.ui.capcraft.CapPanelFrame
+import com.alex.photoeditor.ui.capcraft.CapSlider
+import com.alex.photoeditor.ui.capcraft.CapTabs
+import com.alex.photoeditor.ui.capcraft.CapType
+import com.alex.photoeditor.ui.capcraft.rememberEffectPreview
+import io.github.artcraftandroid.capcraft.core.MobileSession
+import io.github.artcraftandroid.capcraft.core.Motion
 import com.alex.photoeditor.core.ScrubCopy
 import com.alex.photoeditor.core.VideoStore
 import com.alex.photoeditor.core.TimelineClip
@@ -117,6 +138,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
@@ -130,7 +153,13 @@ private data class ScrubRenderRequest(
     val minUs: Long,
     val maxUs: Long,
     val exact: Boolean = false,
-    val seq: Long = 0L
+    val seq: Long = 0L,
+    /** Engine catalogue id when this clip renders through CapCraft. */
+    val effectId: String? = null,
+    /** Playing back rather than dragging: the engine reads the source files. */
+    val playing: Boolean = false,
+    val effectIntensity: Float? = null,
+    val effectIntensityKey: String? = null
 )
 
 /** Small, rotating distractions for the wait while a frame-exact export runs. */
@@ -168,8 +197,23 @@ fun VideoEditorScreen(
     // at open; dragging reads one file per instant.
     var scrubCopies by remember { mutableStateOf<List<ScrubCopy?>>(emptyList()) }
     var scrubFrame by remember { mutableStateOf<Bitmap?>(null) }
-    var showScrubLoading by remember { mutableStateOf(false) }
     val scrubFrameCache = remember { android.util.LruCache<String, Bitmap>(12) }
+    // Scrub copies found by path. Probing the disk for one on every drag frame
+    // stalls the decode lane, so a miss is retried at most twice a second and
+    // a hit is remembered for the whole session.
+    val foundCopies = remember { java.util.concurrent.ConcurrentHashMap<String, ScrubCopy>() }
+    val lastCopyProbe = remember { AtomicLong(0L) }
+    fun copyFor(path: String): ScrubCopy? {
+        foundCopies[path]?.let { return it }
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = lastCopyProbe.get()
+        if (now - last < 500L) return null
+        if (!lastCopyProbe.compareAndSet(last, now)) return null
+        val full = runCatching { VideoStore.durationUs(File(path)) }.getOrNull() ?: return null
+        val copy = ScrubCopy.existing(context, path, full) ?: return null
+        foundCopies[path] = copy
+        return copy
+    }
     var scrubSegmentIndex by remember { mutableStateOf(0) }
     // All per-frame work happens on one dedicated thread; the UI only posts
     // timestamps. Preparation still happens once at editor open.
@@ -178,31 +222,56 @@ fun VideoEditorScreen(
     }
     val renderRequests = remember { Channel<ScrubRenderRequest>(Channel.CONFLATED) }
     val renderSeq = remember { AtomicLong(0L) }
+    var lastAppliedSeq by remember { mutableStateOf(0L) }
 
     fun postRender(request: ScrubRenderRequest) {
         val tagged = request.copy(seq = renderSeq.incrementAndGet())
         renderRequests.trySend(tagged)
     }
     var videoAspect by remember { mutableStateOf(16f / 9f) }
+    // While a filtered clip plays, the engine's frames replace MediaPlayer's
+    // picture; the raw SurfaceView is hidden so it cannot flash through.
+    var playEffectActive by remember { mutableStateOf(false) }
+    /** CapCraft-style playback picture: engine frames, triple-buffered. */
+    var playbackFrame by remember { mutableStateOf<ImageBitmap?>(null) }
+    var lastPlaybackFrameMs by remember { mutableStateOf(0L) }
+    /** Pixel size of the preview on this screen, measured from its layout. */
+    var previewLongSidePx by remember { mutableStateOf(720) }
     var saveMenuOpen by remember { mutableStateOf(false) }
     var showBatteryPrompt by remember { mutableStateOf(false) }
     // Tapping a clip opens its own tool bar under the timeline.
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     var clipActionHint by remember { mutableStateOf<String?>(null) }
+    var filterPickerOpen by remember { mutableStateOf(false) }
+    var filterTab by remember { mutableStateOf(0) }
+    var engineFilters by remember {
+        mutableStateOf<List<EngineRenderer.FilterInfo>>(emptyList())
+    }
+    var engineError by remember { mutableStateOf<String?>(null) }
+    val filterScope = rememberCoroutineScope()
+
+    fun loadFilters() {
+        filterScope.launch(Dispatchers.IO) {
+            runCatching {
+                EngineRenderer.init(context)
+                EngineRenderer.filters()
+            }.onSuccess { found ->
+                engineFilters = found
+                engineError = null
+            }.onFailure { failure ->
+                val chain = generateSequence<Throwable>(failure) { it.cause }
+                    .take(4)
+                    .joinToString(" <- ") {
+                        "${it.javaClass.simpleName}: ${it.message ?: "no message"}"
+                    }
+                engineError = chain
+                android.util.Log.e("EBX-ENGINE", "filter catalogue failed", failure)
+            }
+        }
+    }
 
     fun comingNext(feature: String): () -> Unit = {
         clipActionHint = "$feature editing is coming in the next update."
-    }
-
-    // Debounce the loading screen: progress can settle around a boundary and
-    // a short delay prevents the flash/hide/flash cycle during imports.
-    LaunchedEffect(vm.scrubPrep) {
-        if (vm.scrubPrep is EditorViewModel.ScrubPrepState.Preparing) {
-            showScrubLoading = true
-        } else {
-            delay(250L)
-            showScrubLoading = false
-        }
     }
 
     // Upgrades skipped onboarding, so ask for notifications once at the first
@@ -459,16 +528,98 @@ fun VideoEditorScreen(
         syncAddedAudio(play = isPlaying, seek = true)
     }
 
+    // The effect catalogue lives in the native library; load it once, off
+    // the main thread, when the editor opens.
+    LaunchedEffect(Unit) { loadFilters() }
+
+    // CapCraft has the plain session open before the shelf is opened: tiles
+    // only have to composite a frame. Prepare it as soon as a clip is selected,
+    // so tapping Filters never waits for the file to be imported and seeked.
+    var tileSession by remember { mutableStateOf<MobileSession?>(null) }
+    LaunchedEffect(selectedClipId) {
+        val clip = vm.videoClips.firstOrNull { it.id == selectedClipId } ?: return@LaunchedEffect
+        tileSession = withContext(Dispatchers.IO) {
+            val key = "tiles|${clip.sourcePath}|${clip.startUs}|${clip.endUs}"
+            val prepared = runCatching {
+                EngineRenderer.sessionFor(
+                    context, key, clip.sourcePath, clip.startUs, clip.durationUs, 30, null
+                )
+            }.getOrNull()
+            // Warm the decoder once: CapCraft's session is already playing by
+            // the time its picker opens, so its first tile is a warm frame.
+            prepared?.let { session ->
+                val warm = engineFilters.firstOrNull()
+                if (warm != null) {
+                    runCatching { EngineRenderer.thumbnail(session, warm.id, 0L, 64, 64) }
+                }
+            }
+            prepared
+        }
+    }
     // One exact frame per request, decoded off the main thread. The source
     // time is clamped to the clip's own window, so nothing can spill over a cut.
-    fun frameKey(request: ScrubRenderRequest): String =
-        "${request.path}|${request.sourceUs / 33_000L}"
+    /** Resolution tier: sharp when stopped, lighter when playing, fast in a drag. */
+    fun engineSize(request: ScrubRenderRequest): Pair<Int, Int> {
+        val cap = when {
+            request.exact -> 1920
+            request.playing -> 720
+            else -> 540
+        }
+        val long = minOf(previewLongSidePx, cap).coerceAtLeast(2)
+        val w: Int
+        val h: Int
+        if (videoAspect >= 1f) {
+            w = long
+            h = (long / videoAspect).roundToInt()
+        } else {
+            h = long
+            w = (long * videoAspect).roundToInt()
+        }
+        return w / 2 * 2 to h / 2 * 2
+    }
+
+    fun frameKey(request: ScrubRenderRequest): String {
+        val (w, h) = if (request.effectId != null) engineSize(request) else 0 to 0
+        return "${request.path}|${request.sourceUs / 33_000L}|" +
+            "${request.effectId ?: ""}|${request.effectIntensity ?: 0f}|${w}x$h"
+    }
 
     fun decodeFrame(request: ScrubRenderRequest): Bitmap? {
         val key = frameKey(request)
         scrubFrameCache.get(key)?.let { return it }
         val at = request.sourceUs.coerceIn(request.minUs, request.maxUs - 1L)
-        val copy = if (request.exact) null else scrubCopies.getOrNull(scrubSegmentIndex)
+
+        // A clip with a CapCraft effect must come from the same renderer the
+        // export will use, or preview and export would disagree. The engine
+        // session holds just this clip, trimmed to this exact source window.
+        request.effectId?.let { effect ->
+            return runCatching {
+                val sessionKey = "preview|${request.path}|${request.minUs}|" +
+                    "${request.maxUs}|$effect|${request.effectIntensity}"
+                val session = EngineRenderer.sessionFor(
+                    context,
+                    sessionKey,
+                    request.path,
+                    request.minUs,
+                    request.maxUs - request.minUs,
+                    30,
+                    effect,
+                    request.effectIntensityKey,
+                    request.effectIntensity,
+                )
+                val (w, h) = engineSize(request)
+                val motion = when {
+                    request.exact -> Motion.STILL
+                    request.playing -> Motion.PLAYING
+                    else -> Motion.SCRUBBING
+                }
+                EngineRenderer.frame(session, at - request.minUs, w, h, motion)
+            }.getOrNull()
+        }
+
+        // Look the copy up live: it is still being written in the background,
+        // so a cached null would starve scrubbing until the editor reopened.
+        val copy = if (request.exact) null else copyFor(request.path)
         var bitmap = copy?.frameAt(at)
         // If the scrub copy isn't ready (or the playhead is at rest), decode
         // the original file directly. Never leave the preview black.
@@ -501,8 +652,11 @@ fun VideoEditorScreen(
             // off the scrub-copy lane so a drag never queues behind one.
             val dispatcher = if (request.exact) Dispatchers.IO else decoderDispatcher
             val bitmap = withContext(dispatcher) { decodeFrame(request) }
-            // A newer playhead position arrived while decoding: drop this one.
-            if (bitmap != null && request.seq == renderSeq.get()) {
+            // Apply the newest completed frame, even while the finger moves.
+            // Requiring seq == current dropped every in-flight frame during a
+            // drag, so the preview only moved after the playhead stopped.
+            if (bitmap != null && request.seq >= lastAppliedSeq) {
+                lastAppliedSeq = request.seq
                 withContext(Dispatchers.Main) { scrubFrame = bitmap }
             }
         }
@@ -510,7 +664,7 @@ fun VideoEditorScreen(
 
     // Copies are built at import time by the ViewModel. Adopt whatever exists
     // now and again when preparation advances; never build in the editor.
-    LaunchedEffect(vm.videoPreviewSegments, vm.scrubPrep) {
+    LaunchedEffect(vm.videoPreviewSegments) {
         val segments = vm.videoPreviewSegments
         withContext(decoderDispatcher) {
             scrubFrameCache.evictAll()
@@ -521,6 +675,9 @@ fun VideoEditorScreen(
                 ScrubCopy.existing(context, segment.path, full)
             }
             scrubCopies = built
+            segments.forEachIndexed { index, segment ->
+                built.getOrNull(index)?.let { foundCopies[segment.path] = it }
+            }
             val first = segments.firstOrNull()
             if (first != null) {
                 val frame = built.firstOrNull()?.frameAt(first.startUs)
@@ -529,7 +686,10 @@ fun VideoEditorScreen(
                             path = first.path,
                             sourceUs = first.startUs,
                             minUs = first.startUs,
-                            maxUs = first.startUs + first.durationUs
+                            maxUs = first.startUs + first.durationUs,
+                            effectId = first.effectId,
+                            effectIntensity = first.effectIntensity,
+                            effectIntensityKey = first.effectIntensityKey
                         )
                     )
                 if (frame != null) withContext(Dispatchers.Main) { scrubFrame = frame }
@@ -652,16 +812,129 @@ fun VideoEditorScreen(
         }
     }
 
+    // The ruler clock must keep moving even when the playback loop above is
+    // restarted by a segment change or a stalled preview. Read MediaPlayer's
+    // position directly and publish it on every tick.
+    LaunchedEffect(isPlaying) {
+        while (isPlaying) {
+            delay(33L)
+            val mp = player ?: continue
+            val segment = vm.videoPreviewSegments.getOrNull(activeSegment) ?: continue
+            val local = ((mp.currentPosition.toLong() * 1000L) - segment.startUs)
+                .coerceAtLeast(0L)
+            vm.setVideoPlayhead(segment.timelineStartUs + local)
+            // If the engine pump has stopped producing frames (for example a
+            // trim moved the clip into a new session that could not open),
+            // uncover MediaPlayer's surface instead of showing one frame
+            // forever. The audio and the clock keep running either way.
+            if (playbackFrame != null &&
+                System.currentTimeMillis() - lastPlaybackFrameMs > 300L
+            ) {
+                playbackFrame = null
+            }
+        }
+    }
+
+    // CapCraft's preview pump: one engine frame per display tick, the next
+    // one prepared while the current is on screen, and a late frame skipped
+    // rather than caught up on. Triple buffering keeps the shown bitmap
+    // untouched while the next one is written.
+    LaunchedEffect(isPlaying, previewLongSidePx, videoAspect, vm.videoPreviewSegments) {
+        if (!isPlaying) {
+            playbackFrame = null
+            return@LaunchedEffect
+        }
+        // CapCraft caps at 1080 on its short side, but this phone renders a
+        // 1080x1920 engine frame in ~159 ms (6 fps). 540x960 measured ~30 ms,
+        // which is the difference between a smooth preview and a slideshow.
+        val short = previewLongSidePx.coerceAtMost(540).coerceAtLeast(2)
+        val rawW = if (videoAspect >= 1f) (short * videoAspect).toInt() else short
+        val rawH = if (videoAspect >= 1f) short else (short / videoAspect).toInt()
+        val frameW = (rawW / 2 * 2).coerceAtLeast(2)
+        val frameH = (rawH / 2 * 2).coerceAtLeast(2)
+        val buffers = arrayOfNulls<android.graphics.Bitmap>(3)
+        var next = 0
+        fun take(): android.graphics.Bitmap? = buffers[next]
+        fun put(bitmap: android.graphics.Bitmap) {
+            buffers[next] = bitmap
+            next = (next + 1) % buffers.size
+        }
+
+        var session: MobileSession? = null
+        var sessionKey = ""
+        suspend fun sessionFor(seg: EditorViewModel.VideoPreviewSegment): MobileSession {
+            val key = "play|${seg.path}|${seg.startUs}|${seg.durationUs}|" +
+                "${seg.effectId}|${seg.effectIntensity}"
+            if (session != null && key == sessionKey) return session!!
+            val opened = withContext(Dispatchers.IO) {
+                EngineRenderer.sessionFor(
+                    context, key, seg.path, seg.startUs, seg.durationUs, 30,
+                    seg.effectId, seg.effectIntensityKey, seg.effectIntensity,
+                )
+            }
+            session = opened
+            sessionKey = key
+            return opened
+        }
+
+        var lastCost = 0L
+        suspend fun make(s: MobileSession, frame: Long): android.graphics.Bitmap? =
+            withContext(decoderDispatcher) {
+                // A quarter into the frame: the engine returns the frame
+                // nearest the time asked for, and the exact middle was a tie
+                // that came back as the previous one too often.
+                val at = (4L * frame + 1L) * 1_000_000L / 120L
+                val started = System.currentTimeMillis()
+                val made = runCatching {
+                    EngineRenderer.frameInto(s, at, frameW, frameH, Motion.PLAYING, take())
+                }.getOrNull()
+                lastCost = System.currentTimeMillis() - started
+                made?.also { put(it) }
+            }
+
+        var shown = -1L
+        var ready: android.graphics.Bitmap? = null
+        var readyFrame = -1L
+        withContext(AndroidUiDispatcher.Main) {
+            while (isActive && isPlaying) {
+                withFrameNanos { }
+                val (index, local) = vm.timelineToSource(vm.videoPlayheadUs)
+                val seg = vm.videoPreviewSegments.getOrNull(index) ?: continue
+                // A trim changes the clip's source window and therefore its
+                // session key. A failure here must not kill the pump and
+                // freeze the last picture on screen.
+                val s = runCatching { sessionFor(seg) }.getOrNull() ?: continue
+                val frame = local * 30L / 1_000_000L
+                if (frame == shown) continue
+                val bitmap = (if (frame == readyFrame) ready else null) ?: make(s, frame) ?: break
+                playbackFrame = bitmap.asImageBitmap()
+                lastPlaybackFrameMs = System.currentTimeMillis()
+                shown = frame
+                // Pre-roll the next frame only when there is time for it.
+                // Otherwise skip straight to the frame the clock is on, so
+                // a slow engine never makes the picture lag the audio.
+                if (lastCost < 20L) {
+                    readyFrame = frame + 1
+                    ready = make(s, readyFrame) ?: break
+                } else {
+                    readyFrame = -1L
+                    ready = null
+                }
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(CapPalette.EditorTop)
     ) {
-        // --- top bar
+        // --- top bar: CapCraft's 50dp dark chrome with a cyan save action
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
+                .height(50.dp)
+                .background(CapPalette.Chrome)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -669,47 +942,38 @@ fun VideoEditorScreen(
                 name = "Back to videos",
                 icon = Icons.AutoMirrored.Filled.ArrowBack,
                 onClick = { vm.closeVideoEditor() },
+                tint = CapPalette.DockText,
                 contentDescription = "Back to videos"
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text("Video editor", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                Text("Video editor", style = CapType.Title, color = CapPalette.Text)
                 Text(
                     uri?.lastPathSegment ?: "",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = CapType.Tiny,
+                    color = CapPalette.TextSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
             NamedActionIconButton(name = "Undo", icon = Icons.AutoMirrored.Filled.Undo,
-                onClick = vm::undoVideoEdit, enabled = vm.canVideoUndo, contentDescription = "Undo")
+                onClick = vm::undoVideoEdit, enabled = vm.canVideoUndo,
+                tint = CapPalette.DockText, contentDescription = "Undo")
             NamedActionIconButton(name = "Redo", icon = Icons.AutoMirrored.Filled.Redo,
-                onClick = vm::redoVideoEdit, enabled = vm.canVideoRedo, contentDescription = "Redo")
+                onClick = vm::redoVideoEdit, enabled = vm.canVideoRedo,
+                tint = CapPalette.DockText, contentDescription = "Redo")
 
-            // Same save affordance as the photo editor: a full-size tonal
-            // button with a chevron and a two-option menu.
+            // CapCraft's export affordance: a compact cyan chip, not a
+            // Material tonal button. The two save options stay in its menu.
             Box {
-                FilledTonalIconButton(
-                    onClick = { saveMenuOpen = true },
+                Box(
                     modifier = Modifier
-                        .size(48.dp)
-                        .semantics { contentDescription = "Save options" }
+                        .size(width = 65.dp, height = 32.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CapPalette.Accent)
+                        .clickable { saveMenuOpen = true }
+                        .semantics { contentDescription = "Save options" },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            Icons.Filled.Save,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Icon(
-                            Icons.Filled.ArrowDropDown,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .size(13.dp)
-                                .align(Alignment.BottomEnd)
-                        )
-                    }
+                    Text("SAVE", style = CapType.BodyStrong.copy(color = CapPalette.OnAccent))
                 }
                 DropdownMenu(
                     expanded = saveMenuOpen,
@@ -756,7 +1020,7 @@ fun VideoEditorScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 6.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .background(CapPalette.Card)
                     .padding(horizontal = 16.dp, vertical = 14.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -764,39 +1028,39 @@ fun VideoEditorScreen(
                         Modifier
                             .size(9.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary.copy(alpha = pulse))
+                            .background(CapPalette.Accent.copy(alpha = pulse))
                     )
                     Spacer(Modifier.width(9.dp))
                     Text(
                         "Saving your video…",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        style = CapType.BodyStrong,
+                        color = CapPalette.DockText
                     )
                     Spacer(Modifier.weight(1f))
                     Text(
                         "${(vm.saveProgress * 100).roundToInt()}%",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        style = CapType.BodyStrong,
+                        color = CapPalette.DockText
                     )
                 }
                 Spacer(Modifier.height(10.dp))
                 LinearProgressIndicator(
                     progress = { vm.saveProgress.coerceIn(0f, 1f) },
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.2f),
+                    color = CapPalette.Accent,
+                    trackColor = CapPalette.DockText.copy(alpha = 0.2f),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
                     SAVING_TIPS[tipIndex],
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                    style = CapType.Small,
+                    color = CapPalette.DockText
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "You can close the app — we'll notify you when it's saved.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                    style = CapType.Tiny,
+                    color = CapPalette.DockText.copy(alpha = 0.75f)
                 )
                 Spacer(Modifier.height(6.dp))
                 TextButton(
@@ -805,8 +1069,8 @@ fun VideoEditorScreen(
                 ) {
                     Text(
                         "Cancel save",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error
+                        style = CapType.Tiny,
+                        color = CapPalette.Danger
                     )
                 }
             }
@@ -818,17 +1082,17 @@ fun VideoEditorScreen(
                 .weight(1f)
                 .fillMaxWidth()
                 .heightIn(min = 180.dp)
-                .background(Color.Black),
+                .background(CapPalette.Black),
             contentAlignment = Alignment.Center
         ) {
             when {
                 vm.videoPreviewSegments.isEmpty() -> {
                     if (vm.isPreparingPreview) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                            CircularProgressIndicator(color = CapPalette.Accent)
                             Spacer(Modifier.height(8.dp))
                             Text("Preparing preview…", color = Color.White,
-                                style = MaterialTheme.typography.labelSmall)
+                                style = CapType.Tiny)
                         }
                     } else {
                         Text("No video open", color = Color.White)
@@ -852,6 +1116,12 @@ fun VideoEditorScreen(
                             fittedW = maxWidth
                             fittedH = maxWidth / videoAspect
                         }
+                        val density = LocalDensity.current.density
+                        LaunchedEffect(fittedW, fittedH, density) {
+                            previewLongSidePx = maxOf(
+                                fittedW.value * density, fittedH.value * density
+                            ).roundToInt()
+                        }
                         AndroidView(
                             factory = { ctx ->
                                 SurfaceView(ctx).apply {
@@ -867,20 +1137,26 @@ fun VideoEditorScreen(
                                     })
                                 }
                             },
-                            modifier = Modifier.width(fittedW).height(fittedH)
+                            modifier = Modifier
+                                .width(fittedW)
+                                .height(fittedH)
+                                .alpha(if (isPlaying && playbackFrame != null) 0f else 1f)
                         )
                         // CapCraft-style monitor: a persistent bitmap stays on
                         // screen until a new frame replaces it. No black gap.
-                        val frame = scrubFrame
+                        val frame: ImageBitmap? = if (isPlaying) {
+                            playbackFrame
+                        } else {
+                            scrubFrame?.asImageBitmap()
+                        }
                         if (frame != null) {
                             Image(
-                                frame.asImageBitmap(),
+                                frame,
                                 null,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
                                     .width(fittedW)
                                     .height(fittedH)
-                                    .alpha(if (isPlaying) 0f else 1f)
                             )
                         }
                     }
@@ -901,7 +1177,7 @@ fun VideoEditorScreen(
                         },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (!prepared) CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        if (!prepared) CircularProgressIndicator(color = CapPalette.Accent)
                         else if (!isPlaying) {
                             Box(
                                 Modifier.size(72.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f)),
@@ -918,7 +1194,7 @@ fun VideoEditorScreen(
         // --- extended, scrollable timeline. Each clip is drawn at its own
         // position and width, so moving one does not squash the others.
         Column(
-            modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+            modifier = Modifier.fillMaxWidth().background(CapPalette.Timeline)
         ) {
             val selectedVideoClip = vm.videoClips.firstOrNull { it.id == selectedClipId }
             val selectedAudioClip = vm.audioClips.firstOrNull { it.id == selectedClipId }
@@ -999,7 +1275,10 @@ fun VideoEditorScreen(
                                     path = segment.path,
                                     sourceUs = sourceUs,
                                     minUs = segment.startUs,
-                                    maxUs = segment.startUs + segment.durationUs
+                                    maxUs = segment.startUs + segment.durationUs,
+                                    effectId = segment.effectId,
+                                    effectIntensity = segment.effectIntensity,
+                                    effectIntensityKey = segment.effectIntensityKey
                                 )
                             )
                             positionUs = us
@@ -1029,7 +1308,10 @@ fun VideoEditorScreen(
                                 sourceUs = s.startUs + local,
                                 minUs = s.startUs,
                                 maxUs = s.startUs + s.durationUs,
-                                exact = true
+                                exact = true,
+                                effectId = s.effectId,
+                                effectIntensity = s.effectIntensity,
+                                effectIntensityKey = s.effectIntensityKey
                             )
                         )
                     }
@@ -1061,12 +1343,6 @@ fun VideoEditorScreen(
                             onClick = { vm.cutVideoAtPlayhead() }
                         ),
                         ClipAction(
-                            "Trim", Icons.Filled.Crop,
-                            onClick = {
-                                clipActionHint = "Drag the clip's right edge to trim it."
-                            }
-                        ),
-                        ClipAction(
                             if (selectedVideoClip.muted) "Unmute" else "Mute",
                             if (selectedVideoClip.muted) Icons.Filled.VolumeOff
                             else Icons.Filled.VolumeUp,
@@ -1079,7 +1355,10 @@ fun VideoEditorScreen(
                         ClipAction("Speed", Icons.Filled.Speed, comingNext("Speed"), ready = false),
                         ClipAction("Volume", Icons.Filled.VolumeUp, comingNext("Volume"), ready = false),
                         ClipAction("Fade", Icons.Filled.Gradient, comingNext("Fade"), ready = false),
-                        ClipAction("Filters", Icons.Filled.AutoAwesome, comingNext("Filters"), ready = false),
+                        ClipAction(
+                            "Filters", Icons.Filled.AutoAwesome,
+                            onClick = { filterPickerOpen = true }
+                        ),
                         ClipAction("Adjust", Icons.Filled.Tune, comingNext("Adjust"), ready = false),
                         ClipAction("Mask", Icons.Filled.Visibility, comingNext("Mask"), ready = false),
                         ClipAction("Reverse", Icons.Filled.SwapHoriz, comingNext("Reverse"), ready = false),
@@ -1103,12 +1382,6 @@ fun VideoEditorScreen(
                     hint = clipActionHint,
                     onDone = { selectedClipId = null; clipActionHint = null },
                     actions = listOf(
-                        ClipAction(
-                            "Trim", Icons.Filled.ContentCut,
-                            onClick = {
-                                clipActionHint = "Drag either edge of the audio strip to trim it."
-                            }
-                        ),
                         ClipAction("Volume", Icons.Filled.VolumeUp, comingNext("Volume"), ready = false),
                         ClipAction("Fade", Icons.Filled.Gradient, comingNext("Fade"), ready = false),
                         ClipAction("Beats", Icons.Filled.GraphicEq, comingNext("Beats"), ready = false),
@@ -1129,45 +1402,121 @@ fun VideoEditorScreen(
             // tools moved up into the timeline header.
         }
 
-        val prep = vm.scrubPrep
-        if (showScrubLoading && prep is EditorViewModel.ScrubPrepState.Preparing) {
-            ScrubLoadingScreen(prep.percent)
-        }
     }
-}
 
-/** Brief first-open screen while a new video's scrub copy is being written. */
-@Composable
-private fun ScrubLoadingScreen(percent: Int) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .clickable(enabled = true, onClick = {}),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            modifier = Modifier.padding(32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.height(18.dp))
-            Text(
-                "Preparing video for smooth scrubbing…",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onBackground
+    if (filterPickerOpen) {
+        val selected = vm.videoClips.firstOrNull { it.id == selectedClipId }
+        val current = selected?.effectId
+        val chosenInfo = engineFilters.firstOrNull { it.id == current }
+        // CapCraft's panel rises from the bottom over a dimmed editor; it is
+        // not a dialog floating in the middle of the screen.
+        Box(Modifier.fillMaxSize()) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    .clickable { filterPickerOpen = false },
             )
-            Spacer(Modifier.height(12.dp))
-            LinearProgressIndicator(
-                progress = (percent.coerceIn(0, 100)) / 100f,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "$percent%",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
+                CapPanelFrame(
+                    title = "Filters",
+                    height = 380.dp,
+                    onDone = { filterPickerOpen = false },
+                ) {
+                    CapTabs(listOf("Filters", "Looks"), filterTab) { filterTab = it }
+
+                    if (engineError != null) {
+                        Text(
+                            "Engine did not load: $engineError",
+                            style = CapType.Small.copy(color = CapPalette.Danger),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                        )
+                        TextButton(onClick = { loadFilters() }) {
+                            Text("Retry", color = CapPalette.Text)
+                        }
+                    }
+
+                    if (chosenInfo?.intensityKey != null) {
+                        val value = selected?.effectIntensity ?: chosenInfo.default
+                        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                            Text(
+                                "INTENSITY: ${chosenInfo.name.uppercase()}",
+                                style = CapType.Small.copy(color = CapPalette.Accent),
+                            )
+                            CapSlider(
+                                value = value.coerceIn(chosenInfo.min, chosenInfo.max),
+                                range = chosenInfo.min..chosenInfo.max,
+                                label = { String.format("%.2f", it) },
+                                onChange = { next ->
+                                    selectedClipId?.let { id ->
+                                        vm.setClipEffect(id, chosenInfo.id, next, chosenInfo.intensityKey)
+                                    }
+                                },
+                                onDone = {},
+                            )
+                        }
+                    }
+
+                    TextButton(onClick = {
+                        selectedClipId?.let { vm.setClipEffect(it, null) }
+                        filterPickerOpen = false
+                    }) {
+                        Text(if (current == null) "None (current)" else "None", color = CapPalette.Text)
+                    }
+
+                    // CapCraft's own shelf rules: Adjust lives in its own panel,
+                    // and cutout/colour/basic effect packages have other tools.
+                    val shown = engineFilters.filter {
+                        when (filterTab) {
+                            0 -> it.kind == "filter" && it.id != "concat.adjust" &&
+                                it.category != "Adjust"
+                            else -> it.kind == "effect" &&
+                                it.category !in setOf("Cutout", "Color", "Basic", "Text")
+                        }
+                    }
+                    if (shown.isEmpty() && engineError == null) {
+                        Text(
+                            "Loading the engine catalogue...",
+                            style = CapType.Small,
+                            modifier = Modifier.padding(horizontal = 12.dp),
+                        )
+                    }
+                    CapChoiceGrid(shown.size) { index ->
+                        val filter = shown[index]
+                        CapGridTile(
+                            label = filter.name,
+                            selected = filter.id == current,
+                            onClick = {
+                                selectedClipId?.let { id ->
+                                    vm.setClipEffect(
+                                        id, filter.id, filter.default, filter.intensityKey
+                                    )
+                                }
+                            },
+                        ) {
+                            val tileAtUs = (vm.videoPlayheadUs / 500_000L) * 500_000L
+                            val side = 216
+                            val tileW: Int
+                            val tileH: Int
+                            if (videoAspect >= 1f) {
+                                tileW = side
+                                tileH = (side / videoAspect).toInt().coerceAtLeast(2)
+                            } else {
+                                tileH = side
+                                tileW = (side * videoAspect).toInt().coerceAtLeast(2)
+                            }
+                            val picture = rememberEffectPreview(
+                                tileSession, filter.id, tileAtUs, tileW, tileH
+                            )
+                            if (picture != null) {
+                                CapTileImage(picture, filter.name)
+                            } else {
+                                CapTilePlaceholder(filter.id)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
