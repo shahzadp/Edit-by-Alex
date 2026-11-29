@@ -81,7 +81,10 @@ data class VideoExportRequest(
     /** When set, pixels come from this CapCraft engine project (full timeline). */
     val engineProjectPath: String? = null,
     /** The engine's own timeline length, not the sum of exported source clips. */
-    val timelineDurationUs: Long? = null
+    val timelineDurationUs: Long? = null,
+    /** Canvas from the engine document, used when sources cannot be probed. */
+    val exportWidth: Int? = null,
+    val exportHeight: Int? = null
 )
 
 /**

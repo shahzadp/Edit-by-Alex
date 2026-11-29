@@ -1,0 +1,51 @@
+{
+  "id": "capcut-unki-tareef-mein",
+  "name": "unki tareef mein",
+  "description": "One picture under captions that type themselves out in time with the soundtrack. Preview shows this editor's own result.",
+  "canvasWidth": 720,
+  "canvasHeight": 1280,
+  "fps": 30,
+  "durationUs": 25400000,
+  "author": "Edit for the day",
+  "sourceUrl": "https://www.capcut.com/tv2/ZSsfcb2r4/",
+  "previewAsset": "unki_tareef_preview_small.mp4",
+  "thumbAsset": "unki_tareef_our_thumb.jpg",
+  "audioAsset": "unki_tareef_audio.m4a",
+  "materials": [
+    { "id": "p1", "kind": "image", "placeholder": true, "label": "Picture" }
+  ],
+  "blocks": [
+    {
+      "kind": "sequence",
+      "materials": ["p1"],
+      "startUs": 0,
+      "durationUs": 25400000,
+      "effectId": "concat.moody",
+      "effectParams": { "depth": 70 },
+      "effects": [
+        { "id": "capcraft.flash", "params": { "amount": 15, "speed": 2 } }
+      ]
+    },
+    {
+      "kind": "typing",
+      "stepMs": 120,
+      "stepChars": 5,
+      "look": {
+        "fontSize": 0.055,
+        "fontWeight": 700,
+        "color": "#ffffff",
+        "align": "left",
+        "offsetY": 0.12
+      },
+      "phrases": [
+        { "text": "UNKI TAREEF MEN KAHE KYA", "startUs": 200000, "durationUs": 3800000, "typingUs": 3000000 },
+        { "text": "ALFAAZ HI NAHIN HAI", "startUs": 4400000, "durationUs": 2800000, "typingUs": 2200000 },
+        { "text": "JO KUCH MERA HAIN SAB KUCH", "startUs": 7400000, "durationUs": 2800000, "typingUs": 2400000 },
+        { "text": "UNKA", "startUs": 10400000, "durationUs": 1800000, "typingUs": 1000000, "stepChars": 1 },
+        { "text": "UNSE JYADA KASAM SE HUMKO", "startUs": 12400000, "durationUs": 3800000, "typingUs": 3000000 },
+        { "text": "KOI KHASH HI NAHIN HAIN", "startUs": 16400000, "durationUs": 3000000, "typingUs": 2800000 },
+        { "text": "KHAYAL HAIN BADA UNKAA", "startUs": 20000000, "durationUs": 4200000, "typingUs": 3000000 }
+      ]
+    }
+  ]
+}

@@ -51,6 +51,8 @@ object VideoExportJob {
                 exportBitrateKbps = request.exportBitrateKbps,
                 engineProjectPath = request.engineProjectPath,
                 timelineDurationUs = request.timelineDurationUs,
+                exportWidth = request.exportWidth,
+                exportHeight = request.exportHeight,
             )
             lastWarning = VideoTranscoder.lastAudioWarning
             lastAudioPackets = VideoTranscoder.lastAudioPackets

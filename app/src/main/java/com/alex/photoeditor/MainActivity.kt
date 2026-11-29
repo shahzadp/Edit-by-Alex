@@ -187,6 +187,12 @@ class MainActivity : ComponentActivity() {
             // The video editor is its own destination: Back returns to Videos.
             vm.showVideoEditor -> vm.closeVideoEditor()
 
+            // Templates: Back leaves the tab; the preview itself handles Back
+            // first to return to the grid.
+            vm.showTemplates -> {
+                if (vm.templatePreviewOpen) vm.closeTemplatePreview() else vm.closeTemplates()
+            }
+
             // An image is open on the editor tab: step back to the editor home.
             vm.hasImage -> vm.closeImage()
 

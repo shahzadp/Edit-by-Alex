@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Folder
@@ -148,6 +149,11 @@ fun EditorScreen(
                 )
         ) {
                 when {
+                    vm.showTemplates -> TemplatesScreen(
+                        vm = vm,
+                        onUse = { vm.closeTemplates() },
+                    )
+
                     vm.showVideoEditor -> VideoEditorScreen(
                         vm = vm,
                         onPickVideo = onPickVideo,
@@ -211,9 +217,12 @@ fun EditorScreen(
         // The selected clip's action bar uses this space instead.
         if (!vm.showVideoEditor) {
             AppBottomNavBar(
-                gallerySelected = vm.showGallery,
-                onSelectEditor = vm::closeGallery,
-                onSelectGallery = vm::openGallery
+                gallerySelected = vm.showGallery && !vm.showTemplates,
+                editorSelected = !vm.showGallery && !vm.showTemplates,
+                templatesSelected = vm.showTemplates,
+                onSelectEditor = vm::openEditor,
+                onSelectGallery = vm::openGallery,
+                onSelectTemplates = vm::openTemplates,
             )
         }
     }
@@ -420,8 +429,11 @@ private fun EditorContent(
 @Composable
 private fun AppBottomNavBar(
     gallerySelected: Boolean,
+    editorSelected: Boolean,
+    templatesSelected: Boolean,
     onSelectEditor: () -> Unit,
-    onSelectGallery: () -> Unit
+    onSelectGallery: () -> Unit,
+    onSelectTemplates: () -> Unit,
 ) {
     NavigationBar(
         modifier = Modifier.fillMaxWidth()
@@ -444,12 +456,27 @@ private fun AppBottomNavBar(
             )
         )
         NavigationBarItem(
-            selected = !gallerySelected,
+            selected = editorSelected,
             onClick = onSelectEditor,
             icon = { Icon(Icons.Filled.Edit, contentDescription = null) },
             label = { Text(stringResource(R.string.title_editor)) },
             alwaysShowLabel = true,
             modifier = Modifier.semantics { contentDescription = "Editor" },
+            colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
+                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                unselectedIconColor = MaterialTheme.colorScheme.onSurface,
+                selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                unselectedTextColor = MaterialTheme.colorScheme.onSurface,
+                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
+            )
+        )
+        NavigationBarItem(
+            selected = templatesSelected,
+            onClick = onSelectTemplates,
+            icon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null) },
+            label = { Text("Templates") },
+            alwaysShowLabel = true,
+            modifier = Modifier.semantics { contentDescription = "Templates" },
             colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
                 selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 unselectedIconColor = MaterialTheme.colorScheme.onSurface,

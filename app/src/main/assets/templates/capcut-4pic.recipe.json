@@ -1,0 +1,43 @@
+{
+  "id": "capcut-4pic-new-trend",
+  "name": "4 Pic,s New Trend",
+  "description": "Four photos in a grid, then one by one, with the original soundtrack and transitions. Preview shows this editor's own result.",
+  "canvasWidth": 720,
+  "canvasHeight": 1280,
+  "fps": 30,
+  "author": "Zara Noor",
+  "sourceUrl": "https://www.capcut.com/tv2/ZSsyjGLer/",
+  "previewAsset": "capcut_4pic_preview_small.mp4",
+  "thumbAsset": "capcut_4pic_our_thumb.jpg",
+  "audioAsset": "capcut_4pic_audio.m4a",
+  "materials": [
+    { "id": "p1", "kind": "image", "placeholder": true, "label": "Photo 1" },
+    { "id": "p2", "kind": "image", "placeholder": true, "label": "Photo 2" },
+    { "id": "p3", "kind": "image", "placeholder": true, "label": "Photo 3" },
+    { "id": "p4", "kind": "image", "placeholder": true, "label": "Photo 4" }
+  ],
+  "blocks": [
+    {
+      "kind": "grid",
+      "materials": ["p1", "p2", "p3", "p4"],
+      "startUs": 0,
+      "durationUs": 9000000,
+      "columns": 2,
+      "segments": 2,
+      "pushIn": 0.06,
+      "transitionIn": { "id": "capcraft.diamond", "duration": 0.45 }
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p1", "p2", "p3", "p4"],
+      "startUs": 9000000,
+      "durationUs": 2250000,
+      "transitions": [
+        { "id": "capcraft.fade-white", "duration": 0.5 },
+        { "id": "capcraft.split", "duration": 0.45 },
+        { "id": "concat.light-leak-flash", "duration": 0.45 },
+        { "id": "concat.glitch-warp", "duration": 0.4 }
+      ]
+    }
+  ]
+}

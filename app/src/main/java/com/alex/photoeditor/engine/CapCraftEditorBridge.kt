@@ -226,6 +226,10 @@ object CapCraftEditorBridge : CapCraftEditorHost {
         if (documentJson.isBlank()) return ""
         val (video, audio) = clipsOf(documentJson)
         if (video.isEmpty()) return ""
+        val root = runCatching { json.parseToJsonElement(documentJson) as? JsonObject }.getOrNull()
+        val canvas = root?.get("video") as? JsonObject
+        val canvasW = (canvas?.get("width") as? JsonPrimitive)?.content?.toIntOrNull()
+        val canvasH = (canvas?.get("height") as? JsonPrimitive)?.content?.toIntOrNull()
         val token = System.currentTimeMillis()
         val started = VideoExportService.start(
             context,
@@ -237,6 +241,8 @@ object CapCraftEditorBridge : CapCraftEditorHost {
                 exportBitrateKbps = bitrateKbps,
                 engineProjectPath = projectPath,
                 timelineDurationUs = timelineDurationUs,
+                exportWidth = canvasW,
+                exportHeight = canvasH,
             ),
             token,
         )

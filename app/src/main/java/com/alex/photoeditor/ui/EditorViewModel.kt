@@ -213,9 +213,47 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
      * launch rather than on the editor.
      */
     var showGallery by mutableStateOf(true)
+    /** The Templates tab is a peer of Gallery and Editor. */
+    var showTemplates by mutableStateOf(false)
+        private set
+    var templatePreviewOpen by mutableStateOf(false)
+        private set
+    var selectedTemplateId by mutableStateOf<String?>(null)
         private set
 
     fun openGallery() {
+        showGallery = true
+        showTemplates = false
+    }
+
+    fun openTemplatePreview(id: String) {
+        templatePreviewOpen = true
+        selectedTemplateId = id
+    }
+
+    fun closeTemplatePreview() {
+        templatePreviewOpen = false
+        selectedTemplateId = null
+    }
+
+    fun openEditor() {
+        showTemplates = false
+        templatePreviewOpen = false
+        showGallery = false
+    }
+
+    fun openTemplates() {
+        showTemplates = true
+        templatePreviewOpen = false
+        selectedTemplateId = null
+        showGallery = false
+        showVideoEditor = false
+    }
+
+    fun closeTemplates() {
+        showTemplates = false
+        templatePreviewOpen = false
+        selectedTemplateId = null
         showGallery = true
     }
 
@@ -353,6 +391,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             initVideoTimeline(durationUs)
             statusMessage = null
             showGallery = false
+            showTemplates = false
             if (EditorFlavor.USE_CAPCRAFT_EDITOR) {
                 val draft = Json.encodeToString(currentVideoDraft())
                 CapCraftEditorBridge.attach(getApplication())
@@ -1039,6 +1078,7 @@ class EditorViewModel(app: Application) : AndroidViewModel(app) {
             rebuildPreview()
             showProjects = false
             showGallery = false
+            showTemplates = false
             if (EditorFlavor.USE_CAPCRAFT_EDITOR) {
                 val draft = Json.encodeToString(currentVideoDraft())
                 CapCraftEditorBridge.attach(getApplication())

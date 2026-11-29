@@ -1,0 +1,71 @@
+{
+  "id": "capcut-new-template",
+  "name": "New template",
+  "description": "A single picture with four lyric blocks typed in sync with the soundtrack. Preview shows this editor's own result.",
+  "canvasWidth": 720,
+  "canvasHeight": 1280,
+  "fps": 30,
+  "durationUs": 17400000,
+  "author": "Asim Khan2581",
+  "sourceUrl": "https://www.capcut.com/tv2/ZSsfTRjkF/",
+  "previewAsset": "new_template_preview_small.mp4",
+  "thumbAsset": "new_template_our_thumb.jpg",
+  "audioAsset": "new_template_audio.m4a",
+  "materials": [
+    { "id": "p1", "kind": "image", "placeholder": true, "label": "Picture" }
+  ],
+  "blocks": [
+    {
+      "kind": "sequence",
+      "materials": ["p1"],
+      "startUs": 0,
+      "durationUs": 17400000,
+      "effects": [
+        { "id": "capcraft.old-film", "params": { "tone": 80, "grain": 35 } }
+      ]
+    },
+    {
+      "kind": "typing",
+      "stepMs": 120,
+      "stepChars": 5,
+      "look": {
+        "fontFamily": "DM Serif Display",
+        "fontSize": 0.045,
+        "fontWeight": 700,
+        "color": "#ffffff",
+        "align": "left",
+        "offsetY": -0.18
+      },
+      "phrases": [
+        {
+          "text": "RAATAN\nLamiyan\nKALIYAN\nNei\nSAMIYEH",
+          "startUs": 1200000,
+          "durationUs": 4200000,
+          "typingUs": 3000000,
+          "look": { "fontFamily": "DM Serif Display", "fontSize": 0.045, "fontWeight": 700, "color": "#ffffff", "align": "left", "offsetY": -0.18 }
+        },
+        {
+          "text": "KARIYA\nUmraan\nWALIYA\nNei\nSAMIYEH",
+          "startUs": 5600000,
+          "durationUs": 3800000,
+          "typingUs": 2800000,
+          "look": { "fontFamily": "DM Serif Display", "fontSize": 0.045, "fontWeight": 700, "color": "#ffffff", "align": "right", "offsetY": 0.28 }
+        },
+        {
+          "text": "SAMMI\nMeri\nWAAR\nMei\nWAARI",
+          "startUs": 9800000,
+          "durationUs": 4600000,
+          "typingUs": 3200000,
+          "look": { "fontFamily": "DM Serif Display", "fontSize": 0.045, "fontWeight": 700, "color": "#ffffff", "align": "right", "offsetY": -0.18 }
+        },
+        {
+          "text": "Mein\nWarian\nNei\nSAMIYEH",
+          "startUs": 15000000,
+          "durationUs": 2400000,
+          "typingUs": 1600000,
+          "look": { "fontFamily": "DM Serif Display", "fontSize": 0.045, "fontWeight": 700, "color": "#ffffff", "align": "left", "offsetY": 0.28 }
+        }
+      ]
+    }
+  ]
+}

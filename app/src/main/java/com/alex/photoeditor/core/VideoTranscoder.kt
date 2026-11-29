@@ -63,7 +63,9 @@ object VideoTranscoder {
         exportFps: Int? = null,
         exportBitrateKbps: Int? = null,
         engineProjectPath: String? = null,
-        timelineDurationUs: Long? = null
+        timelineDurationUs: Long? = null,
+        exportWidth: Int? = null,
+        exportHeight: Int? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         val startedAt = System.currentTimeMillis()
         lastAudioWarning = null
@@ -74,6 +76,7 @@ object VideoTranscoder {
                 transcode(
                     context, clips, output, onProgress, replacementAudio,
                     exportResolution, exportFps, exportBitrateKbps, engineProjectPath, timelineDurationUs,
+                    exportWidth, exportHeight,
                 )
             ).also {
                 android.util.Log.w(
@@ -110,7 +113,9 @@ object VideoTranscoder {
         exportFps: Int?,
         exportBitrateKbps: Int?,
         engineProjectPath: String?,
-        timelineDurationUs: Long?
+        timelineDurationUs: Long?,
+        exportWidth: Int?,
+        exportHeight: Int?
     ): File {
         val active = clips.filter { it.durationUs > 0L }.let { list ->
             // Clips are exported in timeline order, not list order, so a moved
@@ -122,8 +127,19 @@ object VideoTranscoder {
         if (active.isEmpty()) throw IllegalStateException("The timeline is empty")
 
         val probes = active.associate { it.sourcePath to probe(context, it.sourcePath) }
-        val first = probes[active.first().sourcePath]
-            ?: throw IllegalStateException("Could not read the first clip")
+        // Engine exports render pixels from the project, so still images and
+        // engine-generated media need no MediaExtractor probe at all.
+        val first = probes[active.first().sourcePath] ?: if (engineProjectPath != null) {
+            SourceInfo(
+                width = exportWidth ?: 1080,
+                height = exportHeight ?: 1920,
+                rotation = 0,
+                durationUs = timelineDurationUs ?: 0L,
+                bitRate = 0,
+            )
+        } else {
+            throw IllegalStateException("Could not read the first clip")
+        }
 
         // A single clip that is simply the whole file is already exact; copy it
         // instead of burning minutes of encoding.
