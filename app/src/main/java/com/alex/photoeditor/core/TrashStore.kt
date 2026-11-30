@@ -147,13 +147,18 @@ object TrashStore {
         removed.size
     }
 
-    /** Everything in the bin, newest first. */
+    /**
+     * Everything in the bin, newest first. Entries whose files are already
+     * gone are hidden: otherwise they show up forever and cannot be acted on.
+     */
     fun list(context: Context): List<TrashEntry> =
-        readIndex(context).sortedByDescending { it.deletedAt }
+        readIndex(context)
+            .filter { File(it.storedPath).exists() }
+            .sortedByDescending { it.deletedAt }
 
     /** Total size of all binned files, for the "N items, X MB" line. */
     fun totalBytes(context: Context): Long =
-        readIndex(context).sumOf { it.sizeBytes }
+        list(context).sumOf { File(it.storedPath).length() }
 
     /**
      * Restores [entry] by moving it back to its original path. If the name
@@ -176,19 +181,25 @@ object TrashStore {
 
     /** Permanently deletes [entry]. Cannot be undone. */
     suspend fun deleteForever(context: Context, entry: TrashEntry): Boolean = withContext(Dispatchers.IO) {
-        val deleted = File(entry.storedPath).runCatching { delete() }.getOrDefault(false)
-        removeFromIndex(context, entry.id)
+        val file = File(entry.storedPath)
+        // Only forget an entry once its file is really gone. Dropping the
+        // index row after a failed delete strands the copy in app storage,
+        // invisible in the bin and impossible to clean from the UI.
+        val deleted = !file.exists() || file.runCatching { delete() }.getOrDefault(false)
+        if (deleted) removeFromIndex(context, entry.id)
         deleted
     }
 
     /** Empties the bin. Returns how many files were deleted. */
     suspend fun empty(context: Context): Int = withContext(Dispatchers.IO) {
-        val entries = readIndex(context)
         var deleted = 0
-        entries.forEach { entry ->
-            if (File(entry.storedPath).runCatching { delete() }.getOrDefault(false)) deleted++
+        val remaining = readIndex(context).filterNot { entry ->
+            val file = File(entry.storedPath)
+            val gone = !file.exists() || file.runCatching { delete() }.getOrDefault(false)
+            if (gone) deleted++
+            gone
         }
-        writeIndex(context, emptyList())
+        writeIndex(context, remaining)
         deleted
     }
 
@@ -250,10 +261,13 @@ object TrashStore {
             source.inputStream().use { input ->
                 dest.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
             }
-            if (dest.exists() && dest.length() == source.length() && dest.length() > 0) {
-                source.delete()
+            if (dest.exists() && dest.length() == source.length() && dest.length() > 0 &&
+                source.runCatching { delete() }.getOrDefault(false)
+            ) {
                 true
             } else {
+                // Never leave a copy behind when the original could not be
+                // removed: that silently doubles app data on every trash.
                 dest.delete()
                 false
             }

@@ -285,14 +285,19 @@ fun TrashScreen(vm: GalleryViewModel) {
                 )
             }
         } else {
+            val appBinBytes = vm.trashEntries.sumOf { entry ->
+                runCatching { java.io.File(entry.storedPath).length() }.getOrDefault(0L)
+            }
+            val systemBytes = vm.systemTrashItems.sumOf { it.sizeBytes }
             Text(
-                "${rows.size} ${if (rows.size == 1) "file" else "files"} · ${formatSize(vm.trashSizeBytes)}",
+                "${rows.size} ${if (rows.size == 1) "file" else "files"} · ${formatSize(vm.trashSizeBytes)}" +
+                    "  (device trash ${formatSize(systemBytes)}, app bin ${formatSize(appBinBytes)})",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 2.dp)
             )
             Text(
-                "Old bin files are removed automatically after 7 days or when the bin passes 512 MB.",
+                "Device-trash items stay until the system clears them. The app bin keeps files for 7 days or 512 MB.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 2.dp)
@@ -367,10 +372,27 @@ fun TrashScreen(vm: GalleryViewModel) {
                     Text("Root entries visible: ${runCatching { root.listFiles()?.size }.getOrNull() ?: -1}")
                     Text("MediaStore trash rows: $fromProvider · filesystem rows: ${vm.systemTrashItems.size - fromProvider}")
                     Text("App bin rows: ${vm.trashEntries.size}")
+                    fun dirSize(dir: java.io.File): Long =
+                        if (!dir.exists()) 0L else
+                            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    Text("App storage (not device trash):", style = MaterialTheme.typography.labelSmall)
+                    Text("Engine projects: ${formatSize(dirSize(java.io.File(context.filesDir, "engine-projects")))}")
+                    Text("Scrub copies: ${formatSize(dirSize(java.io.File(context.cacheDir, "scrub")))}")
+                    Text("Whole cache: ${formatSize(dirSize(context.cacheDir))}")
                     Text(
                         "Bin on disk: ${formatSize(com.alex.photoeditor.core.TrashStore.trashDir(context).listFiles()?.filter { it.isFile && it.name != "trash.json" }?.sumOf { it.length() } ?: 0L)}" +
                             " · in index: ${formatSize(vm.trashEntries.sumOf { it.sizeBytes })}"
                     )
+                    TextButton(onClick = {
+                        val freed = com.alex.photoeditor.core.StorageCleanup.sweepCache(context)
+                        vm.refreshTrash()
+                        android.widget.Toast.makeText(
+                            context,
+                            if (freed > 0L) "Freed ${formatSize(freed)} of app storage"
+                            else "No stale app files to clean",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }) { Text("Clean app storage now") }
                     Text("Samples (up to 8):", style = MaterialTheme.typography.labelSmall)
                     vm.systemTrashItems.take(8).forEach { entry ->
                         Text(

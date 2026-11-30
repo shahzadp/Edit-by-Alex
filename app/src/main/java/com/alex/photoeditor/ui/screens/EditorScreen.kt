@@ -108,7 +108,12 @@ fun EditorScreen(
     LaunchedEffect(vm.capcraftLaunchDraft) {
         val draft = vm.takeCapcraftLaunch() ?: return@LaunchedEffect
         CapCraftEditorBridge.attach(context)
-        CapCraftEditorActivity.launch(context, draft, "")
+        CapCraftEditorActivity.launch(
+            context,
+            draft,
+            "",
+            CapCraftEditorBridge.projectPathFor(draft),
+        )
     }
     val state by vm.preview.collectAsStateWithLifecycle()
 
@@ -659,7 +664,7 @@ private fun EmptyState(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Choose a photo to start editing. Everything stays on this device.",
+            "Everything stays on this device.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

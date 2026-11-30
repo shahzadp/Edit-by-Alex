@@ -81,7 +81,13 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 @Composable
-fun EditorScreen(path: String, incoming: List<Uri>, then: String? = null, close: () -> Unit) {
+fun EditorScreen(
+    path: String,
+    incoming: List<Uri>,
+    then: String? = null,
+    close: () -> Unit,
+    onFirstFrame: (() -> Unit)? = null,
+) {
     val app = LocalContext.current.applicationContext as Application
     val vm: EditorViewModel = viewModel(key = path, factory = EditorViewModel.Factory(app, path))
     val scope = rememberCoroutineScope()
@@ -186,7 +192,7 @@ fun EditorScreen(path: String, incoming: List<Uri>, then: String? = null, close:
                         },
                     ) {
                         // under the full-screen player it is hidden, and would make every frame a second time
-                        if (!vm.fullscreen) Preview(vm, Modifier.fillMaxSize())
+                        if (!vm.fullscreen) Preview(vm, Modifier.fillMaxSize(), onFirstFrame)
                     }
                     PlayBar(vm)
                     Box(Modifier.fillMaxWidth().height(timelineHeight)) {
@@ -285,7 +291,12 @@ fun resolutionLabel(short: Int): String = when {
  * frame (the newest wins); while playing, each frame of the timeline is drawn once, when the display reaches it.
  */
 @Composable
-fun Preview(vm: EditorViewModel, modifier: Modifier) {
+fun Preview(
+    vm: EditorViewModel,
+    modifier: Modifier,
+    onFirstFrame: (() -> Unit)? = null,
+) {
+    val announced = remember { mutableStateOf(false) }
     BoxWithConstraints(modifier.background(Palette.EditorTop), contentAlignment = Alignment.Center) {
         val t = vm.timeline
         if (t == null) {
@@ -302,6 +313,12 @@ fun Preview(vm: EditorViewModel, modifier: Modifier) {
         val frameW = ((shownW * cap).roundToInt() / 2 * 2).coerceAtLeast(2)
         val frameH = ((shownH * cap).roundToInt() / 2 * 2).coerceAtLeast(2)
         val image = rememberFrames(vm, frameW, frameH)
+        LaunchedEffect(image) {
+            if (image != null && !announced.value) {
+                announced.value = true
+                onFirstFrame?.invoke()
+            }
+        }
         Box(
             Modifier
                 .size(with(density) { shownW.toDp() }, with(density) { shownH.toDp() })

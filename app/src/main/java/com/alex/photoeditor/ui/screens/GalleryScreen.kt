@@ -383,8 +383,39 @@ fun GalleryScreen(
     // dialog reopens with the same action rather than dropping the operation.
     var reopenActionAfterFolder by remember { mutableStateOf<MediaAction?>(null) }
     var pendingMove by remember { mutableStateOf<Pair<List<MediaItem>, String>?>(null) }
+    var pendingSystemTrash by remember {
+        mutableStateOf<Triple<List<MediaItem>, String, List<String>>?>(null)
+    }
 
     val scope = rememberCoroutineScope()
+
+    // System Trash is the real recycle bin: items land in the device's trash
+    // and are visible in our Trash tab through SystemTrash.query. The private
+    // bin stays as a fallback for providers that refuse the request.
+    val systemTrashLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val pending = pendingSystemTrash ?: return@rememberLauncherForActivityResult
+        pendingSystemTrash = null
+        val (items, caption, folders) = pending
+        if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        if (caption == "folders") {
+            folders.forEach { folderName ->
+                vm.removeUserFolder(folderName)
+                val root = com.alex.photoeditor.core.FolderMaker.sharedStorageRoot()
+                val primary = java.io.File(root, folderName)
+                val dcim = java.io.File(root, android.os.Environment.DIRECTORY_DCIM)
+                val legacy = java.io.File(dcim, folderName)
+                if (primary.exists() && primary.listFiles()?.isEmpty() == true) primary.delete()
+                if (legacy.exists() && legacy.listFiles()?.isEmpty() == true) legacy.delete()
+            }
+        }
+        vm.removeItemsByUris(items.map { it.uri }.toSet())
+        vm.refreshTrash()
+        exitSelection()
+        exitFolderSelection()
+        message = if (caption == "folders") "Folder deleted (${items.size})" else "Moved to Trash (${items.size})"
+    }
 
     val moveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
@@ -454,6 +485,16 @@ fun GalleryScreen(
 
     fun requestTrash(caption: String, items: List<MediaItem>, userFoldersToForget: List<String> = emptyList()) {
         if (items.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val sender = runCatching {
+                MediaStore.createTrashRequest(context.contentResolver, items.map { it.uri }, true)
+            }.getOrNull()
+            if (sender != null) {
+                pendingSystemTrash = Triple(items, caption, userFoldersToForget)
+                systemTrashLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                return
+            }
+        }
         scope.launch {
             val moved = com.alex.photoeditor.core.TrashStore.importItems(context, items)
             if (moved == 0) {

@@ -32,7 +32,7 @@ import java.util.Locale
  */
 object SystemTrash {
 
-    private const val MAX_SCAN_ITEMS = 4_000
+    private const val MAX_SCAN_ITEMS = 20_000
     private const val MAX_DEPTH = 4
 
     /** One system-trashed file, from either source. */

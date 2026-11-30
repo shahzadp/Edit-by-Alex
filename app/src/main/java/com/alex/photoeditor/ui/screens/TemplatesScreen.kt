@@ -156,7 +156,12 @@ fun TemplatesScreen(vm: com.alex.photoeditor.ui.EditorViewModel, onUse: () -> Un
             busy.value = false
             result.onSuccess { draft ->
                 CapCraftEditorBridge.attach(context)
-                CapCraftEditorActivity.launch(context, draft, "", "")
+                CapCraftEditorActivity.launch(
+                    context,
+                    draft,
+                    "",
+                    CapCraftEditorBridge.projectPathFor(draft),
+                )
                 onUse()
             }.onFailure { failure ->
                 message.value = "Could not use template: ${failure.message}"

@@ -8,8 +8,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -18,11 +23,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import io.github.artcraftandroid.capcraft.core.createProject
 import io.github.artcraftandroid.capcraft.ui.CapCraftTheme
 import io.github.artcraftandroid.capcraft.ui.editor.EditorScreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -61,9 +70,7 @@ class CapCraftEditorActivity : ComponentActivity() {
             CapCraftTheme {
                 val project = readyProject
                 if (project == null) {
-                    Box(Modifier.fillMaxSize().background(Color.Black), Alignment.Center) {
-                        CircularProgressIndicator(color = Color(0xFF00CAE0))
-                    }
+                    EditorLoading()
                 } else {
                     EditorScreen(
                         path = project,
@@ -97,6 +104,33 @@ class CapCraftEditorActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(intent)
+        }
+    }
+}
+
+/** Brief, branded splash while the engine builds the project and first frame. */
+@Composable
+private fun EditorLoading() {
+    Box(Modifier.fillMaxSize().background(Color(0xFF101014)), Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(
+                color = Color(0xFF00CAE0),
+                modifier = Modifier.size(32.dp),
+                strokeWidth = 3.dp,
+            )
+            Spacer(Modifier.height(18.dp))
+            androidx.compose.material3.Text(
+                "Preparing your editor",
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(6.dp))
+            androidx.compose.material3.Text(
+                "Warming up the preview…",
+                color = Color(0xFF9AA0A6),
+                fontSize = 13.sp,
+            )
         }
     }
 }
