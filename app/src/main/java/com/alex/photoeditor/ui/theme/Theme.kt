@@ -29,20 +29,23 @@ val PrismaYellow = Color(0xFFFFD166)
 val PrismaGreen = Color(0xFF06D6A0)
 val PrismaBlue = Color(0xFF118AB2)
 
+/** The app's accent, used by icons and controls across every screen. */
+val AppAccent = Color(0xFF00CAE0)
+
 val Surface0 = Color(0xFF101014)
 val Surface1 = Color(0xFF1A1A21)
 val Surface2 = Color(0xFF25252E)
 val OutlineDim = Color(0xFF3A3A46)
 
 private val BrandDarkColors = darkColorScheme(
-    primary = PrismaPink,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF5C1830),
-    onPrimaryContainer = Color(0xFFFFD9E2),
-    secondary = PrismaGreen,
-    onSecondary = Color(0xFF00281D),
-    secondaryContainer = Color(0xFF0B4636),
-    onSecondaryContainer = Color(0xFFB8F5E2),
+    primary = AppAccent,
+    onPrimary = Color(0xFF00272C),
+    primaryContainer = Color(0xFF0B454C),
+    onPrimaryContainer = Color(0xFFB8F2F7),
+    secondary = AppAccent,
+    onSecondary = Color(0xFF00272C),
+    secondaryContainer = Color(0xFF0B454C),
+    onSecondaryContainer = Color(0xFFB8F2F7),
     tertiary = PrismaYellow,
     onTertiary = Color(0xFF3B2F00),
     tertiaryContainer = Color(0xFF544300),
@@ -73,14 +76,14 @@ private val BrandDarkColors = darkColorScheme(
  * contrast in one direction or the other.
  */
 private val BrandLightColors = lightColorScheme(
-    primary = Color(0xFFB3264E),
+    primary = Color(0xFF00727F),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFD9E2),
-    onPrimaryContainer = Color(0xFF3E001D),
-    secondary = Color(0xFF006B54),
+    primaryContainer = Color(0xFFB8F2F7),
+    onPrimaryContainer = Color(0xFF00272C),
+    secondary = Color(0xFF00727F),
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFB8F5E2),
-    onSecondaryContainer = Color(0xFF002019),
+    secondaryContainer = Color(0xFFB8F2F7),
+    onSecondaryContainer = Color(0xFF00272C),
     tertiary = Color(0xFF7A5900),
     onTertiary = Color.White,
     tertiaryContainer = Color(0xFFFFEFA8),
@@ -182,7 +185,7 @@ fun PhotoEditorTheme(
      * Defaults to true, which is what makes the app match whatever colour the
      * user has chosen on their phone.
      */
-    useDynamicColor: Boolean = true,
+    useDynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colors = resolveColorScheme(darkTheme, useDynamicColor)

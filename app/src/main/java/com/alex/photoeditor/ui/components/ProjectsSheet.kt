@@ -204,7 +204,7 @@ fun ProjectsSheet(vm: EditorViewModel) {
                         Icon(
                             Icons.Filled.Image,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = com.alex.photoeditor.ui.theme.AppAccent,
                             modifier = Modifier.size(48.dp)
                         )
                         Spacer(Modifier.height(12.dp))
@@ -388,7 +388,7 @@ private fun NewProjectOption(
                 Icon(
                     Icons.Filled.Image,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(20.dp)
                 )
             }
@@ -456,7 +456,7 @@ private fun ProjectTile(
                 Icon(
                     Icons.Filled.Image,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(28.dp)
                 )
             }
@@ -490,7 +490,7 @@ private fun ProjectTile(
                 Icon(
                     Icons.Filled.Delete,
                     contentDescription = "Delete ${project.displayName}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(16.dp)
                 )
             }
@@ -548,7 +548,7 @@ private fun VideoDraftTile(
                 Icon(
                     Icons.Filled.Movie,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(28.dp)
                 )
             }
@@ -575,7 +575,7 @@ private fun VideoDraftTile(
                 Icon(
                     Icons.Filled.Delete,
                     contentDescription = "Delete ${draft.name}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(16.dp)
                 )
             }

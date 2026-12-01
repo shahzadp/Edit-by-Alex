@@ -625,6 +625,9 @@ fun GalleryScreen(
     if (vm.showTrash) {
         TrashScreen(vm)
     } else {
+    // A Box root lets the viewers and document reader cover the whole screen,
+    // including the tool bar and category tabs underneath them.
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -861,48 +864,48 @@ fun GalleryScreen(
                     }
                 }
             }
-
-            documentToView?.let { doc ->
-                DocumentViewer(
-                    item = doc,
-                    onClose = { documentToView = null }
-                )
-            }
-
-            viewerItems?.let { items ->
-                MediaViewer(
-                    items = items,
-                    initialIndex = viewerStart,
-                    onDismiss = { viewerItems = null },
-                    onEditPhoto = { uri ->
-                        viewerItems = null
-                        onEditPhoto(uri)
-                    },
-                    onEditVideo = { uri ->
-                        viewerItems = null
-                        onEditVideo(uri)
-                    }
-                )
-            }
-
-            message?.let { text ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 16.dp, start = 24.dp, end = 24.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(MaterialTheme.colorScheme.inverseSurface)
-                        .padding(horizontal = 18.dp, vertical = 10.dp)
-                ) {
-                    Text(
-                        text,
-                        color = MaterialTheme.colorScheme.inverseOnSurface,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-            }
         }
     }
+
+        documentToView?.let { doc ->
+            DocumentViewer(
+                item = doc,
+                onClose = { documentToView = null }
+            )
+        }
+
+        viewerItems?.let { items ->
+            MediaViewer(
+                items = items,
+                initialIndex = viewerStart,
+                onDismiss = { viewerItems = null },
+                onEditPhoto = { uri ->
+                    viewerItems = null
+                    onEditPhoto(uri)
+                },
+                onEditVideo = { uri ->
+                    viewerItems = null
+                    onEditVideo(uri)
+                }
+            )
+        }
+
+        message?.let { text ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 16.dp, start = 24.dp, end = 24.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.inverseSurface)
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            ) {
+                Text(
+                    text,
+                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
     }
 
     if (showNewFolderDialog) {
@@ -1064,6 +1067,7 @@ fun GalleryScreen(
         )
     }
 }
+}
 
 // -------------------------------------------------------------------- top bar
 
@@ -1082,31 +1086,42 @@ private fun GalleryTopBar(
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Spacer(Modifier.weight(1f))
-        NamedActionTonalIconButton(
-            name = stringResource(R.string.action_search),
-            icon = Icons.Filled.Search,
-            onClick = onSearch
-        )
-        SortMenu(sort = sort, onSortChange = onSortChange)
-        NamedActionTonalIconButton(
-            name = stringResource(R.string.action_trash),
-            icon = Icons.Filled.Delete,
-            onClick = onOpenTrash
-        )
-        NamedActionTonalIconButton(
-            name = stringResource(R.string.action_new_folder),
-            icon = Icons.Filled.CreateNewFolder,
-            onClick = onCreateFolder
-        )
-        NamedActionTonalIconButton(
-            name = stringResource(R.string.action_refresh),
-            icon = Icons.Filled.Refresh,
-            onClick = onRefresh,
-            enabled = !isLoading
-        )
+        // Five tools share one rounded strip; each keeps its own ripple.
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            NamedActionTonalIconButton(
+                name = stringResource(R.string.action_search),
+                icon = Icons.Filled.Search,
+                onClick = onSearch,
+                embedded = true
+            )
+            SortMenu(sort = sort, onSortChange = onSortChange)
+            NamedActionTonalIconButton(
+                name = stringResource(R.string.action_trash),
+                icon = Icons.Filled.Delete,
+                onClick = onOpenTrash,
+                embedded = true
+            )
+            NamedActionTonalIconButton(
+                name = stringResource(R.string.action_new_folder),
+                icon = Icons.Filled.CreateNewFolder,
+                onClick = onCreateFolder,
+                embedded = true
+            )
+            NamedActionTonalIconButton(
+                name = stringResource(R.string.action_refresh),
+                icon = Icons.Filled.Refresh,
+                onClick = onRefresh,
+                enabled = !isLoading,
+                embedded = true
+            )
+        }
     }
 
 }
@@ -1122,7 +1137,8 @@ private fun SortMenu(
         NamedActionTonalIconButton(
             name = stringResource(R.string.action_sort),
             icon = Icons.Filled.Sort,
-            onClick = { expanded = true }
+            onClick = { expanded = true },
+            embedded = true
         )
         DropdownMenu(
             expanded = expanded,
@@ -1425,7 +1441,7 @@ private fun MediaTile(
                 Icon(
                     if (item.kind == MediaKind.VIDEO) Icons.Filled.Movie else Icons.Filled.Image,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(32.dp)
                 )
             }
@@ -1576,7 +1592,7 @@ private fun SearchHint() {
         Icon(
             Icons.Filled.Search,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = com.alex.photoeditor.ui.theme.AppAccent,
             modifier = Modifier.size(52.dp)
         )
         Spacer(Modifier.height(14.dp))
@@ -1605,7 +1621,7 @@ private fun SearchEmpty(query: String) {
         Icon(
             Icons.Filled.Search,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = com.alex.photoeditor.ui.theme.AppAccent,
             modifier = Modifier.size(52.dp)
         )
         Spacer(Modifier.height(14.dp))
@@ -1720,7 +1736,7 @@ private fun SearchResultRow(
                         else -> Icons.Filled.Image
                     },
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(26.dp)
                 )
             }
@@ -1983,7 +1999,7 @@ private fun FileRow(
                 Icon(
                     if (item.kind == MediaKind.APK) Icons.Filled.GetApp else Icons.Filled.Description,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(26.dp)
                 )
             }
@@ -2083,7 +2099,7 @@ private fun AudioRow(
                 Icon(
                     Icons.Filled.MusicNote,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(26.dp)
                 )
             }
@@ -2340,7 +2356,7 @@ private fun FolderOrderRow(
                 Icon(
                     Icons.Filled.Folder,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(26.dp)
                 )
             }
@@ -2454,7 +2470,7 @@ private fun FolderTile(
                         else -> Icons.Filled.Folder
                     },
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(44.dp)
                 )
             }
@@ -2692,7 +2708,7 @@ private fun MoveCopyDialog(
                                 Icon(
                                     Icons.Filled.Folder,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(Modifier.width(10.dp))
@@ -2791,7 +2807,7 @@ private fun EmptyTab(tab: GalleryTab) {
                 GalleryTab.APK -> Icons.Filled.GetApp
             },
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = com.alex.photoeditor.ui.theme.AppAccent,
             modifier = Modifier.size(52.dp)
         )
         Spacer(Modifier.height(14.dp))

@@ -107,7 +107,7 @@ fun TapSelectPanel(
                     Icon(
                         Icons.Filled.Clear,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = com.alex.photoeditor.ui.theme.AppAccent,
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(Modifier.size(4.dp))

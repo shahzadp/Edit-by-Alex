@@ -48,9 +48,23 @@ object StorageCleanup {
             }
         }
 
-        // CapCraft keeps a project (with a media copy) for every effect render.
+        // CapCraft keeps a project (with a full media copy) for every edit.
+        // Two kinds exist: effect-render scratch projects and the persistent
+        // projects behind video drafts. Only remove ones no draft references.
+        val retainedProjects = runCatching { VideoDraftStore.listBlocking(context) }
+            .getOrDefault(emptyList())
+            .mapNotNull { it.engineProjectPath }
+            .map { File(it).canonicalPath }
+            .toSet()
         File(context.filesDir, "engine-projects").listFiles()?.forEach { folder ->
             if (folder.isDirectory && folder.lastModified() < oldWork) {
+                freed += deleteTree(folder)
+            }
+        }
+        File(context.filesDir, "projects").listFiles()?.forEach { folder ->
+            if (!folder.isDirectory) return@forEach
+            val retained = runCatching { folder.canonicalPath }.getOrNull() in retainedProjects
+            if (!retained && folder.lastModified() < oldWork) {
                 freed += deleteTree(folder)
             }
         }

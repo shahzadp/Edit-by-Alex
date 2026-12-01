@@ -53,7 +53,52 @@ object VideoDraftStore {
             .sortedByDescending { it.modifiedAt }
     }
 
+    /**
+     * Deletes the draft and everything that belongs only to it: the engine
+     * project (which holds a full copy of the media), the imported source
+     * copies, and their scrub filmstrips. Source files still referenced by
+     * another draft or a photo project are kept.
+     */
     fun delete(context: Context, id: String) {
+        val draft = runCatching {
+            @Suppress("OPT_IN_USAGE")
+            json.decodeFromString<VideoDraft>(fileFor(context, id).readText())
+        }.getOrNull()
         fileFor(context, id).delete()
+
+        val retained = runCatching { listBlocking(context) }
+            .getOrDefault(emptyList())
+            .flatMap { it.videoClips + it.audioClips }
+            .map { File(it.sourcePath).canonicalPath }
+            .toSet()
+
+        draft?.engineProjectPath?.let { path ->
+            if (path.isNotBlank()) runCatching { File(path).deleteRecursively() }
+        }
+        (draft?.videoClips.orEmpty() + draft?.audioClips.orEmpty())
+            .map { it.sourcePath }
+            .distinct()
+            .forEach { path ->
+                if (path.isBlank()) return@forEach
+                val file = File(path)
+                if (runCatching { file.canonicalPath }.getOrNull() !in retained) {
+                    runCatching { file.delete() }
+                }
+                // The filmstrip is keyed by the source path, not the clip.
+                runCatching {
+                    ScrubCopy.folderFor(context, path).deleteRecursively()
+                }
+            }
     }
+
+    /** Synchronous listing, for cleanup code already off the main thread. */
+    fun listBlocking(context: Context): List<VideoDraft> =
+        dir(context).listFiles { f -> f.extension == "json" }
+            .orEmpty()
+            .mapNotNull { file ->
+                runCatching {
+                    @Suppress("OPT_IN_USAGE")
+                    json.decodeFromString<VideoDraft>(file.readText())
+                }.getOrNull()
+            }
 }

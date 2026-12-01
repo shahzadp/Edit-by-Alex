@@ -18,10 +18,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -31,6 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -63,17 +63,22 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +90,7 @@ import com.alex.photoeditor.core.MediaStoreRepository
 import com.alex.photoeditor.ui.components.NamedActionIconButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -92,7 +98,7 @@ import kotlinx.coroutines.withContext
  *
  * Mirrors what a gallery app opens into: swipe between items of the same tab,
  * pinch-zoom photos, play videos and audio in place. The top bar carries the
- * three honest actions — Share, Edit (hands images to the photo editor and
+ * three honest actions Ã¢â‚¬â€ Share, Edit (hands images to the photo editor and
  * videos to the video editor) and Info; a close action is Back.
  *
  * Video and audio play through the platform player rather than a bundled one:
@@ -107,6 +113,7 @@ fun MediaViewer(
     onEditVideo: (Uri) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState(
         initialPage = initialIndex.coerceIn(0, (items.size - 1).coerceAtLeast(0))
     ) { items.size }
@@ -120,11 +127,15 @@ fun MediaViewer(
 
     val current = items.getOrNull(pagerState.currentPage)
 
-    // Pinch-zoom is meaningless if the pager swipes the page away mid-pinch,
-    // so while any photo is zoomed the swipe is suspended. PhotoPage reports
-    // its zoom state up; the last report wins, which is correct in practice
-    // because only the visible page can produce gestures.
-    var zoomed by remember { mutableStateOf(false) }
+    // Photo pages handle their own gestures in one place: a side drag moves
+    // between photos, a pinch zooms, and a zoomed picture pans. The pager is
+    // left in charge of the other kinds, where it works without conflict.
+    fun changePage(direction: Int) {
+        val target = pagerState.currentPage + direction
+        if (target in 0 until items.size) {
+            scope.launch { pagerState.animateScrollToPage(target) }
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -133,7 +144,7 @@ fun MediaViewer(
     ) {
         HorizontalPager(
             state = pagerState,
-            userScrollEnabled = !zoomed,
+            userScrollEnabled = current?.kind != MediaKind.IMAGE,
             modifier = Modifier.fillMaxSize()
         ) { page ->
             val item = items[page]
@@ -141,7 +152,7 @@ fun MediaViewer(
             when (item.kind) {
                 MediaKind.IMAGE -> PhotoPage(
                     item,
-                    onZoomChanged = { zoomed = it },
+                    onPageChange = ::changePage,
                     onOpenWith = { openWith(context, item)?.let { transientMessage = it } }
                 )
                 MediaKind.VIDEO -> VideoPage(item, isCurrent, onOpenWith = {
@@ -156,11 +167,17 @@ fun MediaViewer(
             }
         }
 
-        // Top scrim so the controls stay legible over any photo.
+        // A soft top gradient keeps controls legible without a solid band
+        // eating into the picture.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.55f))
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)
+                    )
+                )
+                .statusBarsPadding()
                 .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -257,7 +274,7 @@ private sealed interface PhotoLoadState {
 @Composable
 private fun PhotoPage(
     item: MediaItem,
-    onZoomChanged: (Boolean) -> Unit,
+    onPageChange: (Int) -> Unit,
     onOpenWith: () -> Unit
 ) {
     val context = LocalContext.current
@@ -283,17 +300,6 @@ private fun PhotoPage(
     var scale by remember(item.id) { mutableStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
 
-    val transformableState = rememberTransformableState { zoomChange, panChange, _ ->
-        scale = (scale * zoomChange).coerceIn(1f, 6f)
-        // Panning only makes sense once zoomed in; below 1x the photo should
-        // sit dead centre rather than drift off screen.
-        offset = if (scale > 1f) offset + panChange * scale else Offset.Zero
-    }
-
-    LaunchedEffect(scale) {
-        onZoomChanged(scale > 1.01f)
-    }
-
     if (state is PhotoLoadState.Failed && gifDrawable == null) {
         PlaybackFailure(
             message = "This image could not be opened.",
@@ -302,58 +308,223 @@ private fun PhotoPage(
         return
     }
 
-    Box(
+    // The bitmap's fitted rectangle, not the whole cell: pinching in the
+    // letterboxed black area must not drive the zoom.
+    val density = LocalDensity.current
+    val bmp = (state as? PhotoLoadState.Ready)?.bitmap
+    val imageAspect = if (bmp != null && bmp.height > 0) {
+        bmp.width.toFloat() / bmp.height
+    } else {
+        val d = gifDrawable
+        if (d != null && d.intrinsicHeight > 0) {
+            d.intrinsicWidth.toFloat() / d.intrinsicHeight
+        } else 1f
+    }
+    var cellSize by remember(item.id) { mutableStateOf(androidx.compose.ui.geometry.Size.Zero) }
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .transformable(transformableState)
-            .pointerInput(item.id) {
-                detectTapGestures(onDoubleTap = {
-                    scale = if (scale > 1.01f) 1f else 2.5f
-                    if (scale == 1f) offset = Offset.Zero
-                })
-            },
-        contentAlignment = Alignment.Center
-    ) {
-        val gif = gifDrawable
-        if (gif != null) {
-            AndroidView(
-                factory = { ctx ->
-                    android.widget.ImageView(ctx).apply {
-                        scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                        setImageDrawable(gif)
-                    }
+            .onGloballyPositioned { cellSize = androidx.compose.ui.geometry.Size(
+                it.size.width.toFloat(), it.size.height.toFloat()
+            ) }
+            .photoGestures(
+                currentScale = { scale },
+                currentOffset = { offset },
+                imageRect = {
+                    val w = cellSize.width.coerceAtLeast(1f)
+                    val h = cellSize.height.coerceAtLeast(1f)
+                    val fittedW = if (imageAspect > w / h) w else h * imageAspect
+                    val fittedH = if (imageAspect > w / h) w / imageAspect else h
+                    Rect(
+                        (w - fittedW) / 2f,
+                        (h - fittedH) / 2f,
+                        (w + fittedW) / 2f,
+                        (h + fittedH) / 2f,
+                    )
                 },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = offset.x
-                        translationY = offset.y
-                    }
-            )
-        } else {
-            val bmp = (state as? PhotoLoadState.Ready)?.bitmap
-            if (bmp == null) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            } else {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = item.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = offset.x
-                            translationY = offset.y
-                        }
+                onTransform = { newScale, newOffset ->
+                    scale = newScale
+                    offset = newOffset
+                },
+                onPageChange = onPageChange,
+            ),
+    ) {
+        val cellW = with(density) { maxWidth.toPx() }
+        val cellH = with(density) { maxHeight.toPx() }
+        val fittedW = if (imageAspect > cellW / cellH) cellW else cellH * imageAspect
+        val fittedH = if (imageAspect > cellW / cellH) cellW / imageAspect else cellH
+        val pictureRect = Rect(
+            (cellW - fittedW) / 2f,
+            (cellH - fittedH) / 2f,
+            (cellW + fittedW) / 2f,
+            (cellH + fittedH) / 2f,
+        )
+        // Draw inside the picture's own rectangle, clipped, so zoom never
+        // reaches the black letterbox around it.
+        Box(
+            modifier = Modifier
+                .offset(
+                    x = with(density) { pictureRect.left.toDp() },
+                    y = with(density) { pictureRect.top.toDp() },
                 )
+                .size(
+                    with(density) { fittedW.toDp() },
+                    with(density) { fittedH.toDp() },
+                ),
+        ) {
+            val transform = Modifier.graphicsLayer {
+                transformOrigin = TransformOrigin(0f, 0f)
+                scaleX = scale
+                scaleY = scale
+                translationX = offset.x
+                translationY = offset.y
+            }
+            val gif = gifDrawable
+            if (gif != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        android.widget.ImageView(ctx).apply {
+                            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                            setImageDrawable(gif)
+                        }
+                    },
+                    modifier = transform.fillMaxSize(),
+                )
+            } else {
+                val bitmap = (state as? PhotoLoadState.Ready)?.bitmap
+                if (bitmap == null) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                } else {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = item.displayName,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = transform.fillMaxSize(),
+                    )
+                }
             }
         }
     }
 }
+
+/**
+ * All photo gestures in one detector. Single-finger drags are owned here so
+ * the pager can never steal a pinch mid-gesture: at 1x they move between
+ * photos, while zoomed they pan the picture (and advance at its edges).
+ */
+private fun Modifier.photoGestures(
+    currentScale: () -> Float,
+    currentOffset: () -> Offset,
+    /** The real, non-letterboxed picture rectangle inside the pager cell. */
+    imageRect: () -> Rect,
+    onTransform: (Float, Offset) -> Unit,
+    onPageChange: (Int) -> Unit,
+): Modifier =
+    pointerInput(Unit) {
+        awaitEachGesture {
+            val first = awaitFirstDown(requireUnconsumed = false)
+            var pinching = false
+            var prevDistance = 1f
+            var prevScale = 1f
+            var prevOffset = Offset.Zero
+            var prevCentre = Offset.Zero
+            var lastSingle = first.position
+            var justEndedPinch = false
+            var edgeDrag = 0f
+            var edgeReported = false
+            val dragStart = first.position
+            var dragEnd = first.position
+            var singleConsumed = false
+
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val down = event.changes.filter { it.pressed }
+                when {
+                    down.size >= 2 -> {
+                        pinching = true
+                        val a = down[0].position
+                        val b = down[1].position
+                        val distance = (a - b).getDistance().coerceAtLeast(1f)
+                        val centre = (a + b) / 2f
+                        if (prevDistance == 1f) {
+                            prevDistance = distance
+                            prevScale = currentScale().coerceAtLeast(0.01f)
+                            prevOffset = currentOffset()
+                            prevCentre = centre
+                        }
+                        val scale = (prevScale * distance / prevDistance).coerceIn(1f, 6f)
+                        val rect = imageRect()
+                        // Work in the picture's own coordinates, not the
+                        // letterboxed cell, and keep the focal point on the
+                        // pixels the user actually touched.
+                        val focalX = ((prevCentre.x - rect.left - prevOffset.x) / prevScale)
+                            .coerceIn(0f, rect.width)
+                        val focalY = ((prevCentre.y - rect.top - prevOffset.y) / prevScale)
+                            .coerceIn(0f, rect.height)
+                        val wanted = if (scale > 1f) {
+                            Offset(
+                                centre.x - rect.left - focalX * scale,
+                                centre.y - rect.top - focalY * scale,
+                            )
+                        } else Offset.Zero
+                        val applied = wanted
+                        onTransform(scale, applied)
+                        prevDistance = distance
+                        prevScale = scale
+                        prevOffset = applied
+                        prevCentre = centre
+                        down.forEach { it.consume() }
+                        justEndedPinch = true
+                    }
+
+                    down.size == 1 -> {
+                        val change = down[0]
+                        dragEnd = change.position
+                        if (justEndedPinch) {
+                            // One finger lifted: continue panning from that
+                            // finger, not from the old two-finger midpoint.
+                            lastSingle = change.position
+                            justEndedPinch = false
+                            change.consume()
+                        } else if (currentScale() > 1.01f) {
+                            // Pan freely while zoomed; there are no corner
+                            // limits now that the pinch handoff is exact.
+                            val delta = change.position - lastSingle
+                            lastSingle = change.position
+                            val scale = currentScale()
+                            val rect = imageRect()
+                            val wanted = Offset(
+                                currentOffset().x + delta.x,
+                                currentOffset().y + delta.y,
+                            )
+                            val clamped = kotlin.math.abs(wanted.x) > rect.width * (scale - 1f)
+                            if (clamped && kotlin.math.abs(delta.x) > 0.5f) edgeDrag += delta.x
+                            else if (!clamped) edgeDrag = 0f
+                            onTransform(scale, wanted)
+                            change.consume()
+                            singleConsumed = true
+                            if (!edgeReported && kotlin.math.abs(edgeDrag) > 80f) {
+                                edgeReported = true
+                                onPageChange(if (edgeDrag > 0) -1 else 1)
+                                break
+                            }
+                        } else {
+                            // At 1x the drag is a page swipe; track it here.
+                            lastSingle = change.position
+                        }
+                    }
+
+                    down.isEmpty() -> break
+                }
+            }
+
+            if (!pinching && !singleConsumed &&
+                kotlin.math.abs(dragEnd.x - dragStart.x) > 80f
+            ) {
+                onPageChange(if (dragEnd.x < dragStart.x) 1 else -1)
+            }
+        }
+    }
 
 // ---------------------------------------------------------------- video page
 
@@ -561,8 +732,13 @@ private fun VideoPage(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))
+                        )
+                    )
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 Text(
                     formatDuration(position),
@@ -852,7 +1028,7 @@ private fun AudioPage(
         val subtitle = listOfNotNull(
             item.artist?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) },
             item.album?.takeIf { it.isNotBlank() && !it.equals("<unknown>", ignoreCase = true) }
-        ).joinToString(" · ")
+        ).joinToString(" Ã‚Â· ")
         if (subtitle.isNotBlank()) {
             Text(
                 subtitle,
@@ -969,7 +1145,7 @@ private fun MediaInfoDialog(item: MediaItem, onClose: () -> Unit) {
                 InfoRow("Added", formatDate(item.dateAdded))
                 if (item.bucket != null) InfoRow("Folder", item.bucket)
                 if (item.width != null && item.height != null) {
-                    InfoRow("Dimensions", "${item.width} × ${item.height}")
+                    InfoRow("Dimensions", "${item.width} Ãƒâ€” ${item.height}")
                 }
                 item.durationMs?.let { InfoRow("Duration", formatDuration(it)) }
                 if (item.kind == MediaKind.AUDIO) {

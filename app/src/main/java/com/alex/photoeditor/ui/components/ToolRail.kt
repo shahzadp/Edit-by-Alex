@@ -100,7 +100,7 @@ fun ToolRail(
                     Icon(
                         Icons.Filled.KeyboardArrowUp,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = com.alex.photoeditor.ui.theme.AppAccent,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -146,7 +146,7 @@ fun ToolRail(
                 Icon(
                     Icons.Filled.KeyboardArrowDown,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(20.dp)
                 )
             }

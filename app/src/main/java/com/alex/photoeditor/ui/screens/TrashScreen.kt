@@ -267,7 +267,7 @@ fun TrashScreen(vm: GalleryViewModel) {
                 Icon(
                     Icons.Filled.RestoreFromTrash,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(64.dp)
                 )
                 Spacer(Modifier.height(14.dp))
@@ -577,7 +577,7 @@ private fun TrashRow(
                         MediaKind.APK, null -> Icons.AutoMirrored.Filled.InsertDriveFile
                     },
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(24.dp)
                 )
             }

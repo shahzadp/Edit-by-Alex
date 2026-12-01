@@ -133,7 +133,7 @@ fun TransformPanel(vm: EditorViewModel, cropMode: Boolean) {
                 Icon(
                     Icons.Filled.Straighten,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = com.alex.photoeditor.ui.theme.AppAccent,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(

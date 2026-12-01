@@ -36,7 +36,7 @@ fun NamedActionIconButton(
     icon: ImageVector,
     onClick: () -> Unit,
     enabled: Boolean = true,
-    tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface,
+    tint: androidx.compose.ui.graphics.Color = com.alex.photoeditor.ui.theme.AppAccent,
     contentDescription: String = name,
     /** Override in dense toolbars so the trailing action button is not clipped. */
     size: Dp = 48.dp
@@ -71,8 +71,10 @@ fun NamedActionTonalIconButton(
     icon: ImageVector,
     onClick: () -> Unit,
     enabled: Boolean = true,
-    tint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurface,
-    contentDescription: String = name
+    tint: androidx.compose.ui.graphics.Color = com.alex.photoeditor.ui.theme.AppAccent,
+    contentDescription: String = name,
+    /** False lets the button sit inside a shared strip without its own plate. */
+    embedded: Boolean = false
 ) {
     val state = rememberTooltipState()
     TooltipBox(
@@ -80,14 +82,26 @@ fun NamedActionTonalIconButton(
         tooltip = { PlainTooltip { Text(name) } },
         state = state
     ) {
-        FilledTonalIconButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = Modifier
-                .size(40.dp)
-                .semantics { this.contentDescription = contentDescription }
-        ) {
-            Icon(icon, contentDescription = null, tint = tint)
+        if (embedded) {
+            IconButton(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = Modifier
+                    .size(40.dp)
+                    .semantics { this.contentDescription = contentDescription }
+            ) {
+                Icon(icon, contentDescription = null, tint = tint)
+            }
+        } else {
+            FilledTonalIconButton(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = Modifier
+                    .size(40.dp)
+                    .semantics { this.contentDescription = contentDescription }
+            ) {
+                Icon(icon, contentDescription = null, tint = tint)
+            }
         }
     }
 }

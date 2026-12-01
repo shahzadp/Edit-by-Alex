@@ -18,8 +18,8 @@ android {
         // require API 26. Older devices keep working, but without effects.
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         // Phones only use these two ABIs. MediaPipe otherwise ships four copies
         // of its native library (~28 MB of dead weight in the APK), and x86

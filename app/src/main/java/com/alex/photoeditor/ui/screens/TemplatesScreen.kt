@@ -380,8 +380,8 @@ private fun TemplateFeed(
                         message?.let { Text(it, color = Color(0xFFFF8080)) }
                         if (busy) CircularProgressIndicator(color = Color(0xFF00CAE0))
                         Spacer(Modifier.height(8.dp))
-                        Button(onClick = { onUse(template) }, modifier = Modifier.fillMaxWidth()) {
-                            Text("Use template")
+                        Button(onClick = { onUse(template) }) {
+                            Text("use")
                         }
                     }
                 }

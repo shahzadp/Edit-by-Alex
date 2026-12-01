@@ -1,11 +1,19 @@
 package com.alex.photoeditor.ui.screens
 
 import androidx.compose.foundation.Image
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -62,8 +70,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.alex.photoeditor.R
 import com.alex.photoeditor.engine.CapCraftEditorBridge
@@ -431,6 +441,50 @@ private fun EditorContent(
  * Stays visible under the fullscreen viewer as well — it doubles as a quick
  * way back to the editor without hunting for the back arrow.
  */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NavChip(
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    val accent = com.alex.photoeditor.ui.theme.AppAccent
+    val colour = if (selected) {
+        accent
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    // Labels are hidden; a long press shows the name as a tooltip.
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = { PlainTooltip { Text(label) } },
+        state = rememberTooltipState(),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onClick)
+                .semantics { this.contentDescription = contentDescription },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(
+                        if (selected) androidx.compose.ui.graphics.Color(0x22222A2E)
+                        else androidx.compose.ui.graphics.Color.Transparent,
+                    )
+                    .padding(horizontal = 30.dp, vertical = 9.dp),
+            ) {
+                Icon(icon, contentDescription = null, tint = colour, modifier = Modifier.size(26.dp))
+            }
+        }
+    }
+}
+
 @Composable
 private fun AppBottomNavBar(
     gallerySelected: Boolean,
@@ -440,56 +494,45 @@ private fun AppBottomNavBar(
     onSelectGallery: () -> Unit,
     onSelectTemplates: () -> Unit,
 ) {
-    NavigationBar(
-        modifier = Modifier.fillMaxWidth()
+    // The system gesture inset is outside the bar: applying it inside the
+    // height used to squeeze the icons and labels into a tiny strip.
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .navigationBarsPadding(),
     ) {
-        // Gallery is the primary first tab and the landing destination when
-        // the app starts; the editor sits second.
-        NavigationBarItem(
-            selected = gallerySelected,
-            onClick = onSelectGallery,
-            icon = { Icon(Icons.Filled.PhotoLibrary, contentDescription = null) },
-            label = { Text(stringResource(R.string.title_gallery)) },
-            alwaysShowLabel = true,
-            modifier = Modifier.semantics { contentDescription = "Gallery" },
-            colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedIconColor = MaterialTheme.colorScheme.onSurface,
-                selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedTextColor = MaterialTheme.colorScheme.onSurface,
-                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
-            )
-        )
-        NavigationBarItem(
-            selected = editorSelected,
-            onClick = onSelectEditor,
-            icon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-            label = { Text(stringResource(R.string.title_editor)) },
-            alwaysShowLabel = true,
-            modifier = Modifier.semantics { contentDescription = "Editor" },
-            colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedIconColor = MaterialTheme.colorScheme.onSurface,
-                selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedTextColor = MaterialTheme.colorScheme.onSurface,
-                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
-            )
-        )
-        NavigationBarItem(
-            selected = templatesSelected,
-            onClick = onSelectTemplates,
-            icon = { Icon(Icons.Filled.AutoAwesome, contentDescription = null) },
-            label = { Text("Templates") },
-            alwaysShowLabel = true,
-            modifier = Modifier.semantics { contentDescription = "Templates" },
-            colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedIconColor = MaterialTheme.colorScheme.onSurface,
-                selectedTextColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                unselectedTextColor = MaterialTheme.colorScheme.onSurface,
-                indicatorColor = MaterialTheme.colorScheme.secondaryContainer
-            )
-        )
+        Row(modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            // TooltipBox has its own layout and ignores weight, so the
+            // weighted Box must be the Row's direct child.
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                NavChip(
+                    selected = gallerySelected,
+                    icon = Icons.Filled.PhotoLibrary,
+                    label = stringResource(R.string.title_gallery),
+                    contentDescription = "Gallery",
+                    onClick = onSelectGallery,
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                NavChip(
+                    selected = editorSelected,
+                    icon = Icons.Filled.Edit,
+                    label = stringResource(R.string.title_editor),
+                    contentDescription = "Editor",
+                    onClick = onSelectEditor,
+                )
+            }
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                NavChip(
+                    selected = templatesSelected,
+                    icon = Icons.Filled.AutoAwesome,
+                    label = "Templates",
+                    contentDescription = "Templates",
+                    onClick = onSelectTemplates,
+                )
+            }
+        }
     }
 }
 
