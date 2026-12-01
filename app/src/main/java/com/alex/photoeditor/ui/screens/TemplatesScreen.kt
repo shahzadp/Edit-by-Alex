@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -260,6 +261,29 @@ fun TemplatesScreen(vm: com.alex.photoeditor.ui.EditorViewModel, onUse: () -> Un
     }
 }
 
+/** The cover stays visible until the video has decoded its first frame. */
+@Composable
+private fun TemplateVideo(file: java.io.File) {
+    val ready = remember { mutableStateOf(false) }
+    AndroidView(
+        factory = { ctx ->
+            VideoView(ctx).apply {
+                setVideoPath(file.absolutePath)
+                setOnPreparedListener { player ->
+                    player.isLooping = true
+                    player.setVolume(1f, 1f)
+                    player.start()
+                    ready.value = true
+                }
+            }
+        },
+        modifier = Modifier
+            .fillMaxSize()
+            .alpha(if (ready.value) 1f else 0f),
+        onRelease = { view -> view.stopPlayback() },
+    )
+}
+
 /**
  * A vertically snapping feed of every template. Swiping changes the current
  * template and keeps the viewmodel in step, so "Use template" always acts on
@@ -329,34 +353,23 @@ private fun TemplateFeed(
             } else null
 
             Box(Modifier.fillParentMaxSize().background(Color(0xFF101014))) {
-                when {
-                    preview != null -> AndroidView(
-                        factory = { ctx ->
-                            VideoView(ctx).apply {
-                                setVideoPath(preview.absolutePath)
-                                setOnPreparedListener { player ->
-                                    player.isLooping = true
-                                    player.setVolume(1f, 1f)
-                                    player.start()
-                                }
-                            }
-                        },
+                // A cover is always drawn first: a pager page must never be
+                // blank while its video is being prepared.
+                thumbs[template.id]?.let { bitmap ->
+                    Image(
+                        bitmap,
+                        contentDescription = template.name,
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
-                        onRelease = { view -> view.stopPlayback() },
                     )
+                }
+                when {
+                    preview != null -> TemplateVideo(preview)
                     isActive && template.previewAsset == null -> frame.value?.let { bitmap ->
                         Image(
                             bitmap,
                             contentDescription = "Template preview",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
-                    else -> thumbs[template.id]?.let { bitmap ->
-                        Image(
-                            bitmap,
-                            contentDescription = template.name,
-                            contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }

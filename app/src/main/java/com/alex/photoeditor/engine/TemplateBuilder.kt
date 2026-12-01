@@ -106,10 +106,22 @@ object TemplateBuilder {
                         }
                     }
                     val media = session.`import`(file.absolutePath)
-                    val length = spec.tracks.flatMap { it.clips }
-                        .maxOfOrNull { it.startUs + it.durationUs } ?: 0L
-                    val view = session.addAudio(media.id, 0L)
-                    trim(session, view.createdId, TemplateClip(durationUs = length))
+                    val length = spec.audioDurationUs.takeIf { it > 0L }
+                        ?: spec.durationUs.takeIf { it > 0L }
+                        ?: spec.tracks.flatMap { it.clips }
+                            .maxOfOrNull { it.startUs + it.durationUs } ?: 0L
+                    // One clip cannot outlast its source, so lay copies end to
+                    // end when transitions make the picture longer than audio.
+                    var placed = 0L
+                    while (placed < length) {
+                        val view = session.addAudio(media.id, placed)
+                        val clip = session.view().rows.flatMap { it.clips }
+                            .firstOrNull { it.id == view.createdId } ?: break
+                        val duration = minOf(clip.durationUs, length - placed)
+                        if (duration <= 0L) break
+                        trim(session, view.createdId, TemplateClip(durationUs = duration))
+                        placed += duration
+                    }
                 }
             }
 
@@ -486,6 +498,16 @@ object TemplateBuilder {
                 put("op", "setClipKey")
                 put("clipId", clipId)
                 put("property", key.property)
+                put("at", key.at)
+                put("value", key.value)
+            }
+        }
+        clip.effectKeys.forEach { key ->
+            command(session) {
+                put("op", "setEffectKey")
+                put("clipId", clipId)
+                put("entry", key.entry)
+                put("key", key.key)
                 put("at", key.at)
                 put("value", key.value)
             }

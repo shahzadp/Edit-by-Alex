@@ -1,0 +1,109 @@
+{
+  "id": "builtin-beach-flow",
+  "name": "Beach Flow",
+  "description": "Two clips breathing in and out on the beat, with a flickering last half, on the original soundtrack.",
+  "canvasWidth": 720,
+  "canvasHeight": 1280,
+  "fps": 30,
+  "durationUs": 13900000,
+  "previewAsset": "beach_preview_final.mp4",
+  "thumbAsset": "beach_our_thumb.jpg",
+  "audioAsset": "beach_audio.m4a",
+  "materials": [
+    { "id": "p1", "kind": "video", "placeholder": true, "label": "First clip" },
+    { "id": "p2", "kind": "video", "placeholder": true, "label": "Second clip" }
+  ],
+  "blocks": [
+    {
+      "kind": "sequence",
+      "materials": ["p1"],
+      "startUs": 0,
+      "durationUs": 3000000,
+      "speed": 0.9,
+      "transitions": [null],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.18 },
+        { "property": "scale", "at": 1.0, "value": 1.0 }
+      ]
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p1"],
+      "startUs": 3000000,
+      "durationUs": 1900000,
+      "speed": 1.1,
+      "transitions": [
+        { "id": "concat.zoom-transition", "duration": 0.35 }
+      ],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.0 },
+        { "property": "scale", "at": 1.0, "value": 1.2 }
+      ]
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p1"],
+      "startUs": 4900000,
+      "durationUs": 2200000,
+      "speed": 1.0,
+      "transitions": [
+        { "id": "concat.whip-pan", "duration": 0.3 }
+      ],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.14 },
+        { "property": "scale", "at": 1.0, "value": 1.0 }
+      ]
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p2"],
+      "startUs": 7100000,
+      "durationUs": 3100000,
+      "speed": 0.6,
+      "transitions": [
+        { "id": "capcraft.flash-in", "duration": 0.35 }
+      ],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.0 },
+        { "property": "scale", "at": 1.0, "value": 1.22 }
+      ],
+      "effects": [
+        { "id": "capcraft.flash", "params": { "amount": 22, "speed": 3 } }
+      ]
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p2"],
+      "startUs": 10200000,
+      "durationUs": 2100000,
+      "speed": 1.0,
+      "transitions": [
+        { "id": "capcraft.fade-white", "duration": 0.3 }
+      ],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.16 },
+        { "property": "scale", "at": 1.0, "value": 1.0 }
+      ],
+      "effects": [
+        { "id": "capcraft.flash", "params": { "amount": 28, "speed": 4 } }
+      ]
+    },
+    {
+      "kind": "sequence",
+      "materials": ["p2"],
+      "startUs": 12300000,
+      "durationUs": 1600000,
+      "speed": 1.1,
+      "transitions": [
+        { "id": "concat.zoom-transition", "duration": 0.25 }
+      ],
+      "keys": [
+        { "property": "scale", "at": 0.0, "value": 1.0 },
+        { "property": "scale", "at": 1.0, "value": 1.14 }
+      ],
+      "effects": [
+        { "id": "capcraft.flash", "params": { "amount": 32, "speed": 5 } }
+      ]
+    }
+  ]
+}

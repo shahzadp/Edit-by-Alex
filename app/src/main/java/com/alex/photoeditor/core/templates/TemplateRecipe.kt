@@ -20,6 +20,8 @@ data class TemplateRecipe(
     val fps: Int = 30,
     /** Total length; no clip is allowed to run past this. */
     val durationUs: Long = 0L,
+    /** Override the soundtrack length (transitions can extend the video). */
+    val audioDurationUs: Long = 0L,
     val author: String = "",
     val sourceUrl: String? = null,
     val previewAsset: String? = null,
@@ -67,6 +69,9 @@ data class RecipeBlock(
     val effectParams: Map<String, Double> = emptyMap(),
     /** Extra effects applied to every picture clip in the block. */
     val effects: List<TemplateEffect> = emptyList(),
+    val effectKeys: List<TemplateEffectKey> = emptyList(),
+    /** Transform keyframes applied to every clip in the block. */
+    val keys: List<TemplateKey> = emptyList(),
     /** Bundled audio file name. */
     val asset: String? = null,
 )

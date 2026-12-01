@@ -27,6 +27,8 @@ object RecipeCompiler {
             canvasWidth = recipe.canvasWidth,
             canvasHeight = recipe.canvasHeight,
             fps = recipe.fps,
+            durationUs = recipe.durationUs,
+            audioDurationUs = recipe.audioDurationUs,
             tracks = if (recipe.durationUs > 0L) {
                 tracks.map { track ->
                     track.copy(
@@ -96,13 +98,19 @@ object RecipeCompiler {
                 TemplateClip(
                     materialId = material,
                     startUs = block.startUs + index * block.durationUs,
-                    durationUs = block.durationUs,
+                    // The engine divides a clip's source window by its speed
+                    // to get the on-screen length. Scale the window here so
+                    // durationUs stays the intended timeline length.
+                    durationUs = (block.durationUs * block.speed).toLong()
+                        .coerceAtLeast(1L),
                     transitionIn = block.transitions.getOrNull(index),
                     speed = block.speed,
                     muted = block.muted,
                     effectId = block.effectId,
                     effectParams = block.effectParams,
                     effects = block.effects,
+                    effectKeys = block.effectKeys,
+                    keys = block.keys,
                 )
             }.toList(),
         )

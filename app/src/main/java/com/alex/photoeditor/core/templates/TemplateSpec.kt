@@ -18,6 +18,8 @@ data class TemplateSpec(
     val canvasWidth: Int = 1080,
     val canvasHeight: Int = 1920,
     val fps: Int = 30,
+    val durationUs: Long = 0L,
+    val audioDurationUs: Long = 0L,
     val tracks: List<TemplateTrack> = emptyList(),
     val materials: List<TemplateMaterial> = emptyList(),
     /** Official preview/cover bundled with a resolved CapCut template. */
@@ -52,6 +54,8 @@ data class TemplateClip(
     val effectParams: Map<String, Double> = emptyMap(),
     /** Additional engine effects, applied in order. */
     val effects: List<TemplateEffect> = emptyList(),
+    /** Animated effect parameters; `at` is a fraction of the clip. */
+    val effectKeys: List<TemplateEffectKey> = emptyList(),
     val scale: Double = 1.0,
     val offsetX: Double = 0.0,
     val offsetY: Double = 0.0,
@@ -61,6 +65,17 @@ data class TemplateClip(
     val transitionIn: TemplateTransition? = null,
     val textLook: TextLook? = null,
     val keys: List<TemplateKey> = emptyList(),
+)
+
+/** One animated parameter of an effect link. */
+@Serializable
+data class TemplateEffectKey(
+    /** Index into the clip's effects. */
+    val entry: Int = 0,
+    val key: String,
+    /** Fraction through the clip, 0..1. */
+    val at: Double,
+    val value: Double,
 )
 
 /** One engine effect and its catalogue knobs. */
