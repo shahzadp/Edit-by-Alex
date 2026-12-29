@@ -125,6 +125,9 @@ import com.alex.photoeditor.core.MediaItem
 import com.alex.photoeditor.core.MediaKind
 import com.alex.photoeditor.core.MediaStoreRepository
 import com.alex.photoeditor.core.FolderMaker
+import com.alex.photoeditor.core.GalleryDelete
+import com.alex.photoeditor.core.TrashStore
+import com.alex.photoeditor.core.isApkItem
 import com.alex.photoeditor.ui.GalleryTab
 import com.alex.photoeditor.ui.GalleryViewModel
 import com.alex.photoeditor.ui.components.MediaViewer
@@ -181,11 +184,22 @@ private enum class MediaAction(val verb: String, val dialogTitle: String, val co
  * A pending Trash operation. [caption] is only used for the confirmation
  * dialog's wording ("files" / "folders"); [userFoldersToForget] are
  * app-bookkept folder names to forget after a successful trash.
+ * [deletePlan] is computed before the dialog opens so its wording matches
+ * exactly what will happen — including APKs that must be deleted forever.
  */
 private data class TrashPlan(
     val caption: String,
     val items: List<MediaItem>,
-    val userFoldersToForget: List<String> = emptyList()
+    val userFoldersToForget: List<String> = emptyList(),
+    val deletePlan: GalleryDelete.Plan? = null
+)
+
+/** Verified result of a deletion; [goneUris] contains only items truly removed from storage. */
+private data class TrashOutcome(
+    val trashed: Int = 0,
+    val binned: Int = 0,
+    val goneUris: Set<Uri> = emptySet(),
+    val blockedApks: List<MediaItem> = emptyList()
 )
 
 private const val PREFS = "gallery_prefs"
@@ -384,37 +398,123 @@ fun GalleryScreen(
     var reopenActionAfterFolder by remember { mutableStateOf<MediaAction?>(null) }
     var pendingMove by remember { mutableStateOf<Pair<List<MediaItem>, String>?>(null) }
     var pendingSystemTrash by remember {
-        mutableStateOf<Triple<List<MediaItem>, String, List<String>>?>(null)
+        mutableStateOf<Triple<GalleryDelete.Plan, String, List<String>>?>(null)
     }
+    /** APKs the system Trash refused — permanent deletion needs its own confirmation. */
+    var confirmForceDelete by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
 
     val scope = rememberCoroutineScope()
 
+    /**
+     * Reconciles what actually happened to [plan]'s files: anything the system
+     * trash request already removed is counted, the rest gets a direct
+     * `IS_TRASHED=1` update (system Trash), the app-private bin for non-APKs,
+     * or a permanent-delete confirmation for APKs. Only files verified gone
+     * from storage are removed from the visible gallery lists.
+     */
+    suspend fun applyTrashFallback(plan: GalleryDelete.Plan): TrashOutcome =
+        withContext(Dispatchers.IO) {
+            var systemTrashed = 0
+            var directTrashed = 0
+            var binned = 0
+            val blocked = ArrayList<MediaItem>()
+            val privateFallback = ArrayList<MediaItem>()
+
+            plan.items.forEach { item ->
+                if (GalleryDelete.isGone(context, item)) {
+                    if (plan.mediaUriFor(item) != null) systemTrashed++
+                    return@forEach
+                }
+                val mediaUri = plan.mediaUriFor(item)
+                if (mediaUri != null) {
+                    if (GalleryDelete.trashDirectly(context, item, mediaUri)) {
+                        directTrashed++
+                        return@forEach
+                    }
+                } else if (isApkItem(item) && GalleryDelete.indexAndTrash(context, item)) {
+                    // Even an unindexed APK can reach system Trash once scanned.
+                    directTrashed++
+                    return@forEach
+                }
+                if (isApkItem(item)) blocked.add(item) else privateFallback.add(item)
+            }
+            if (privateFallback.isNotEmpty()) {
+                binned = TrashStore.importItems(context, privateFallback)
+            }
+            val goneUris = plan.items
+                .filter { GalleryDelete.isGone(context, it) }
+                .map { it.uri }
+                .toSet()
+            TrashOutcome(
+                trashed = systemTrashed + directTrashed,
+                binned = binned,
+                goneUris = goneUris,
+                blockedApks = blocked
+            )
+        }
+
+    /** Shared bookkeeping once every part of a deletion has taken effect. */
+    fun finishTrash(
+        caption: String,
+        userFoldersToForget: List<String>,
+        outcome: TrashOutcome
+    ) {
+        if (caption == "folders") {
+            userFoldersToForget.forEach { folderName ->
+                vm.removeUserFolder(folderName)
+                val root = FolderMaker.sharedStorageRoot()
+                val primary = File(root, folderName)
+                val dcim = File(root, Environment.DIRECTORY_DCIM)
+                val legacy = File(dcim, folderName)
+                if (primary.exists() && primary.listFiles()?.isEmpty() == true) primary.delete()
+                if (legacy.exists() && legacy.listFiles()?.isEmpty() == true) legacy.delete()
+            }
+        }
+        MediaStoreRepository.invalidateFileCache()
+        if (outcome.goneUris.isNotEmpty()) vm.removeItemsByUris(outcome.goneUris)
+        vm.refreshTrashLocal()
+        exitSelection()
+        exitFolderSelection()
+        val movedCount = outcome.trashed + outcome.binned
+        message = when {
+            caption == "folders" -> "Folder deleted ($movedCount)"
+            movedCount == 0 -> "Could not move — the files may be read-only or in use"
+            else -> "Moved to Trash ($movedCount)"
+        }
+        if (outcome.blockedApks.isNotEmpty()) confirmForceDelete = outcome.blockedApks
+    }
+
+    /**
+     * Computes the deletion route before the confirmation dialog opens, so an
+     * APK that cannot reach system Trash is announced as permanent deletion.
+     */
+    fun prepareTrash(
+        caption: String,
+        items: List<MediaItem>,
+        userFoldersToForget: List<String> = emptyList()
+    ) {
+        scope.launch {
+            val deletePlan = withContext(Dispatchers.IO) { GalleryDelete.plan(context, items) }
+            confirmTrash = TrashPlan(caption, items, userFoldersToForget, deletePlan)
+        }
+    }
+
     // System Trash is the real recycle bin: items land in the device's trash
-    // and are visible in our Trash tab through SystemTrash.query. The private
-    // bin stays as a fallback for providers that refuse the request.
+    // and are visible in our Trash tab through SystemTrash.query. Indexed APKs
+    // are sent there too; anything the system refuses is never silently hidden
+    // from the gallery.
     val systemTrashLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val pending = pendingSystemTrash ?: return@rememberLauncherForActivityResult
         pendingSystemTrash = null
-        val (items, caption, folders) = pending
+        val (plan, caption, folders) = pending
         if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        if (caption == "folders") {
-            folders.forEach { folderName ->
-                vm.removeUserFolder(folderName)
-                val root = com.alex.photoeditor.core.FolderMaker.sharedStorageRoot()
-                val primary = java.io.File(root, folderName)
-                val dcim = java.io.File(root, android.os.Environment.DIRECTORY_DCIM)
-                val legacy = java.io.File(dcim, folderName)
-                if (primary.exists() && primary.listFiles()?.isEmpty() == true) primary.delete()
-                if (legacy.exists() && legacy.listFiles()?.isEmpty() == true) legacy.delete()
-            }
+        scope.launch {
+            val outcome = applyTrashFallback(plan)
+            finishTrash(caption, folders, outcome)
+            vm.refreshTrash()
         }
-        vm.removeItemsByUris(items.map { it.uri }.toSet())
-        vm.refreshTrash()
-        exitSelection()
-        exitFolderSelection()
-        message = if (caption == "folders") "Folder deleted (${items.size})" else "Moved to Trash (${items.size})"
     }
 
     val moveLauncher = rememberLauncherForActivityResult(
@@ -483,47 +583,25 @@ fun GalleryScreen(
         moveLauncher.launch(IntentSenderRequest.Builder(sender).build())
     }
 
-    fun requestTrash(caption: String, items: List<MediaItem>, userFoldersToForget: List<String> = emptyList()) {
+    fun requestTrash(
+        caption: String,
+        items: List<MediaItem>,
+        userFoldersToForget: List<String>,
+        computed: GalleryDelete.Plan? = null
+    ) {
         if (items.isEmpty()) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val sender = runCatching {
-                MediaStore.createTrashRequest(context.contentResolver, items.map { it.uri }, true)
-            }.getOrNull()
-            if (sender != null) {
-                pendingSystemTrash = Triple(items, caption, userFoldersToForget)
-                systemTrashLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                return
-            }
-        }
         scope.launch {
-            val moved = com.alex.photoeditor.core.TrashStore.importItems(context, items)
-            if (moved == 0) {
-                message = "Could not move — the files may be read-only or in use"
+            val plan = computed ?: withContext(Dispatchers.IO) { GalleryDelete.plan(context, items) }
+            if (plan.items.isEmpty()) return@launch
+            val sender = plan.trashSender
+            if (sender != null && plan.indexedItems.isNotEmpty()) {
+                pendingSystemTrash = Triple(plan, caption, userFoldersToForget)
+                systemTrashLauncher.launch(IntentSenderRequest.Builder(sender).build())
                 return@launch
             }
-            if (caption == "folders") {
-                userFoldersToForget.forEach { folderName ->
-                    vm.removeUserFolder(folderName)
-                    // The media is gone to the bin now; if the directory is
-                    // empty we created, remove it too — otherwise it lingers
-                    // as a ghost empty folder.
-                    val root = com.alex.photoeditor.core.FolderMaker.sharedStorageRoot()
-                    val primary = java.io.File(root, folderName)
-                    val dcim = java.io.File(root, android.os.Environment.DIRECTORY_DCIM)
-                    val legacy = java.io.File(dcim, folderName)
-                    primary.listFiles()?.isEmpty().let { if (primary.exists() && it == true) primary.delete() }
-                    legacy.listFiles()?.isEmpty().let { if (legacy.exists() && it == true) legacy.delete() }
-                }
-            }
-            // Remove the files from the visible list immediately; the full
-            // library query runs quietly afterwards.
-            vm.removeItemsByUris(items.map { it.uri }.toSet())
-            vm.refreshTrashLocal()
-            exitSelection()
-            exitFolderSelection()
-            // Stay on the screen the user is on: the folder they were viewing,
-            // the selection bar, the viewer — do not jump back to the folder grid.
-            message = if (caption == "folders") "Folder deleted ($moved)" else "Moved to Trash ($moved)"
+            val outcome = applyTrashFallback(plan)
+            finishTrash(caption, userFoldersToForget, outcome)
+            if (outcome.trashed > 0) vm.refreshTrash()
         }
     }
     /**
@@ -653,11 +731,7 @@ fun GalleryScreen(
                     val groups = selectedFolderGroups
                     val items = groups.flatMap { it.items }
                     val forgets = groups.filter { it.userCreated }.map { it.name }
-                    confirmTrash = TrashPlan(
-                        caption = "folders",
-                        items = items,
-                        userFoldersToForget = forgets
-                    )
+                    prepareTrash("folders", items, forgets)
                 },
                 onExit = ::exitFolderSelection
             )
@@ -678,7 +752,7 @@ fun GalleryScreen(
                 onMove = { pendingAction = MediaAction.MOVE },
                 onCopy = { pendingAction = MediaAction.COPY },
                 onDelete = {
-                    confirmTrash = TrashPlan(caption = "files", items = currentSelection())
+                    prepareTrash("files", currentSelection())
                 },
                 onRename = { renameTarget = currentSelection().firstOrNull() },
                 renameEnabled = selectedIds.size == 1,
@@ -1021,14 +1095,36 @@ fun GalleryScreen(
     confirmTrash?.let { plan ->
         val isFolderPlan = plan.caption == "folders"
         val isEmptyFolder = isFolderPlan && plan.items.isEmpty()
+        val foreverApks = plan.deletePlan?.unindexedApks?.size ?: 0
+        val toPrivateBin = plan.deletePlan?.unindexedOthers?.size ?: 0
+        val toSystemTrash = plan.items.size - foreverApks - toPrivateBin
         AlertDialog(
             onDismissRequest = { confirmTrash = null },
-            title = { Text(if (isEmptyFolder) "Remove folders?" else if (isFolderPlan) "Delete folders?" else "Move to Trash?") },
+            title = {
+                Text(
+                    when {
+                        isEmptyFolder -> "Remove folders?"
+                        isFolderPlan -> "Delete folders?"
+                        else -> "Move to Trash?"
+                    }
+                )
+            },
             text = {
                 Text(
                     when {
                         isEmptyFolder ->
                             "The empty folder will be removed."
+                        foreverApks > 0 ->
+                            buildString {
+                                append("${plan.items.size} ${if (plan.items.size == 1) "item" else "items"} will move to the system Trash and can be recovered there for 30 days.")
+                                append(" $foreverApks APK${if (foreverApks == 1) " is" else "s are"} not indexed by the system; if Trash refuses ${if (foreverApks == 1) "it" else "them"}, you'll be asked before deleting permanently.")
+                                if (toPrivateBin > 0) {
+                                    append(" $toPrivateBin ${if (toPrivateBin == 1) "item" else "items"} will use the app's own bin for 7 days.")
+                                }
+                            }
+                        toPrivateBin > 0 ->
+                            "$toSystemTrash ${if (toSystemTrash == 1) "item" else "items"} will move to the system Trash; " +
+                                "$toPrivateBin ${if (toPrivateBin == 1) "item" else "items"} will stay in the app's bin for 7 days."
                         isFolderPlan ->
                             "Everything inside (${plan.items.size} ${if (plan.items.size == 1) "item" else "items"}) will move to the system Trash and can be restored there for 30 days."
                         else ->
@@ -1045,7 +1141,7 @@ fun GalleryScreen(
                             exitFolderSelection()
                             message = "Folder removed"
                         } else {
-                            requestTrash(plan.caption, plan.items, plan.userFoldersToForget)
+                            requestTrash(plan.caption, plan.items, plan.userFoldersToForget, plan.deletePlan)
                         }
                     }
                 ) {
@@ -1061,6 +1157,50 @@ fun GalleryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmTrash = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (confirmForceDelete.isNotEmpty()) {
+        val blocked = confirmForceDelete
+        AlertDialog(
+            onDismissRequest = { confirmForceDelete = emptyList() },
+            title = { Text("Delete permanently?") },
+            text = {
+                Text(
+                    "${blocked.size} APK${if (blocked.size == 1) "" else "s"} could not be moved to the system Trash. " +
+                        "Delete ${if (blocked.size == 1) "it" else "them"} permanently? This cannot be undone."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmForceDelete = emptyList()
+                        scope.launch {
+                            val gone = withContext(Dispatchers.IO) {
+                                blocked.filter { GalleryDelete.deleteApkForever(context, it) }
+                                    .map { it.uri }
+                                    .toSet()
+                            }
+                            if (gone.isNotEmpty()) {
+                                MediaStoreRepository.invalidateFileCache()
+                                vm.removeItemsByUris(gone)
+                                vm.refreshTrashLocal()
+                                vm.refreshTrash()
+                                message = "Deleted ${gone.size} APK${if (gone.size == 1) "" else "s"} permanently"
+                            } else {
+                                message = "Could not delete — the files may be read-only or in use"
+                            }
+                        }
+                    }
+                ) {
+                    Text("Delete forever", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmForceDelete = emptyList() }) {
                     Text("Cancel")
                 }
             }

@@ -7,14 +7,14 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.content.pm.PackageManager
+import com.alex.photoeditor.core.isApkFile
 import java.io.File
 
 private const val MAX_APK_ICON_BYTES = 250L * 1024 * 1024
 
 /** True when the row names/describes an Android package archive. */
 internal fun isApkTrashFile(name: String, mimeType: String): Boolean =
-    mimeType == "application/vnd.android.package-archive" ||
-        name.endsWith(".apk", ignoreCase = true)
+    isApkFile(name, mimeType)
 
 /** APK row shortcut into [loadApkIconFor]. */
 internal fun loadApkIcon(context: Context, row: TrashRowData): Bitmap? = loadApkIconFor(

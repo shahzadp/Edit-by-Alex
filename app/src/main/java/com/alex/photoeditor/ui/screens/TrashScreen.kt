@@ -297,7 +297,7 @@ fun TrashScreen(vm: GalleryViewModel) {
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 2.dp)
             )
             Text(
-                "Device-trash items stay until the system clears them. The app bin keeps files for 7 days or 512 MB.",
+                "Device-trash items stay until the system clears them. The app bin keeps non-APK files for 7 days or 512 MB; APKs are never stored here.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 2.dp)

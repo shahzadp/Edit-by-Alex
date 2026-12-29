@@ -26,6 +26,15 @@ import java.util.Locale
 /** The file families the gallery can browse. */
 enum class MediaKind { IMAGE, VIDEO, AUDIO, DOCUMENT, APK }
 
+/** True when a file name or MIME type identifies an Android package archive. */
+fun isApkFile(name: String, mimeType: String): Boolean =
+    mimeType == "application/vnd.android.package-archive" ||
+        name.endsWith(".apk", ignoreCase = true)
+
+/** True when a gallery item is an APK, whatever source produced it. */
+fun isApkItem(item: MediaItem): Boolean =
+    item.kind == MediaKind.APK || isApkFile(item.name, item.mimeType)
+
 /** One media file visible through MediaStore. */
 data class MediaItem(
     val id: Long,
@@ -701,6 +710,66 @@ object MediaStoreRepository {
                 .query(item.uri, arrayOf(android.provider.MediaStore.MediaColumns.DATA), null, null, null)
                 ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
         }.getOrNull()
+
+    /**
+     * Resolves a `content://media/...` URI for [item], if MediaStore has a
+     * (non-trashed) row for its file.
+     *
+     * Documents and APKs found by [queryFilesFromDisk] carry a FileProvider
+     * URI, which [MediaStore.createTrashRequest] refuses — that used to push
+     * deleted APKs into the app-private trash for 7 days. Passing the
+     * MediaStore Files row instead lets them reach the device's system Trash
+     * like photos and videos. Returns null when the file is not indexed.
+     */
+    fun mediaStoreUriFor(context: Context, item: MediaItem): Uri? {
+        if (item.uri.scheme == "content" && item.uri.authority == "media") return item.uri
+        val path = filePathFor(context, item) ?: return null
+        val volumes = buildList {
+            add("external")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val manager = context.getSystemService(android.os.storage.StorageManager::class.java)
+                    manager.storageVolumes.mapNotNull { it.mediaStoreVolumeName }
+                }.getOrDefault(emptyList()).forEach { if (it !in this) add(it) }
+            }
+        }
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val dataSelection = "${MediaStore.MediaColumns.DATA}=?"
+        volumes.forEach { volume ->
+            val uri = MediaStore.Files.getContentUri(volume)
+            val cursor = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    context.contentResolver.query(
+                        uri,
+                        projection,
+                        android.os.Bundle().apply {
+                            putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_EXCLUDE)
+                            putString(
+                                android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                                dataSelection
+                            )
+                            putStringArray(
+                                android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
+                                arrayOf(path)
+                            )
+                        },
+                        null
+                    )
+                } else {
+                    context.contentResolver.query(
+                        uri, projection, dataSelection, arrayOf(path), null
+                    )
+                }
+            }.getOrNull()
+            val found = runCatching {
+                cursor?.use { c ->
+                    if (c.moveToFirst()) Uri.withAppendedPath(uri, c.getLong(0).toString()) else null
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
+    }
 
     /**
      * Decodes a small thumbnail for grid tiles, or the album art for audio.

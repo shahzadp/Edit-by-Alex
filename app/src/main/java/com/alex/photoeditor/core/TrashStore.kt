@@ -23,6 +23,11 @@ import java.io.File
  * Trashed files deliberately live in app-private storage (not shared
  * storage), so they never re-appear in the gallery, never leak into other
  * file managers, and never corrupt any bucket — until restored.
+ *
+ * APKs are excluded altogether: [GalleryDelete] sends them to the system
+ * Trash when possible and deletes them permanently otherwise, so an installer
+ * archive never occupies app data. Any APK left from an earlier version is
+ * purged on the next cleanup.
  */
 object TrashStore {
 
@@ -66,6 +71,9 @@ object TrashStore {
         val entries = readIndex(context).toMutableList()
         var moved = 0
         items.forEach { item ->
+            // APKs never enter app-private storage — GalleryDelete routes them
+            // to the system Trash or deletes them for real.
+            if (isApkItem(item)) return@forEach
             val source = MediaStoreRepository.filePathFor(context, item)?.takeIf { it.isNotBlank() }
                 ?: return@forEach
             val sourceFile = File(source)
@@ -117,6 +125,13 @@ object TrashStore {
                 diskBytes -= length
             }
         }
+
+        // 0. APKs have no business in app-private storage — purge any left
+        //    here by earlier versions immediately, ignoring 7-day retention.
+        entries.filter { isApkFile(it.name, it.mimeType) }
+            .forEach { erase(File(it.storedPath)) }
+        allFiles.filter { isApkFile(it.name, "application/vnd.android.package-archive") }
+            .forEach { erase(it) }
 
         // 1. Expired by age (index timestamp or real file age).
         entries.filter {
