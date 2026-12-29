@@ -1544,7 +1544,7 @@ private fun MediaTile(
     onClick: () -> Unit,
     onToggleSelect: () -> Unit
 ) {
-    val thumbnail = rememberThumbnail(item, 256)
+    val thumbnail = rememberThumbnail(item, 512)
     val animatedGif = rememberAnimatedGif(item)
 
     Box(
@@ -1808,7 +1808,7 @@ private fun SearchResultRow(
     onToggleSelect: () -> Unit
 ) {
     val context = LocalContext.current
-    val mediaThumb = rememberThumbnail(item, 128)
+    val mediaThumb = rememberThumbnail(item, 256)
     val appIcon by produceState<Bitmap?>(initialValue = null, item.uri) {
         value = if (item.kind == MediaKind.APK) {
             withContext(Dispatchers.IO) {
@@ -2208,7 +2208,7 @@ private fun AudioRow(
     onClick: () -> Unit,
     onToggleSelect: () -> Unit
 ) {
-    val art = rememberThumbnail(item, 128)
+    val art = rememberThumbnail(item, 256)
 
     Row(
         modifier = Modifier
@@ -2460,7 +2460,7 @@ private fun FolderOrderRow(
     val cover = folder.cover
     val context = LocalContext.current
     val thumbnail by produceState<Bitmap?>(initialValue = null, cover?.uri) {
-        value = cover?.let { MediaStoreRepository.loadThumbnail(context, it, 128) }
+        value = cover?.let { MediaStoreRepository.loadThumbnail(context, it, 256) }
     }
     val animatedGif = rememberAnimatedGif(cover)
     Row(
@@ -2564,7 +2564,7 @@ private fun FolderTile(
     val cover = folder.cover
     val context = LocalContext.current
     val thumbnail by produceState<Bitmap?>(initialValue = null, cover?.uri) {
-        value = cover?.let { MediaStoreRepository.loadThumbnail(context, it, 192) }
+        value = cover?.let { MediaStoreRepository.loadThumbnail(context, it, 320) }
     }
     val animatedGif = rememberAnimatedGif(cover)
 

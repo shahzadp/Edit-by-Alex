@@ -68,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -120,6 +121,11 @@ fun MediaViewer(
 
     var showInfo by remember { mutableStateOf(false) }
     var transientMessage by remember { mutableStateOf<String?>(null) }
+    // Measured chrome height: the media stage starts below it, so tall
+    // portrait photos/videos are fitted into the clear area and can never
+    // slide under the title or the top buttons.
+    var topBarHeight by remember { mutableStateOf(0.dp) }
+    val density = LocalDensity.current
 
     // The viewer owns the back gesture while it is up: leaving should land on
     // the grid, not on whatever the editor had underneath.
@@ -145,7 +151,10 @@ fun MediaViewer(
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = current?.kind != MediaKind.IMAGE,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = topBarHeight)
+                .clipToBounds()
         ) { page ->
             val item = items[page]
             val isCurrent = pagerState.currentPage == page
@@ -167,16 +176,14 @@ fun MediaViewer(
             }
         }
 
-        // A soft top gradient keeps controls legible without a solid band
-        // eating into the picture.
+        // The top chrome owns its own strip; the pager below is inset by this
+        // exact measured height so tall images never reach the title/buttons.
         Row(
             modifier = Modifier
+                .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.65f), Color.Transparent)
-                    )
-                )
+                .background(Color.Black)
+                .onGloballyPositioned { topBarHeight = with(density) { it.size.height.toDp() } }
                 .statusBarsPadding()
                 .padding(horizontal = 4.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically

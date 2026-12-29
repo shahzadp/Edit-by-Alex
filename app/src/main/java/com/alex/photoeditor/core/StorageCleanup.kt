@@ -41,6 +41,10 @@ object StorageCleanup {
             }
         }
 
+        // Gallery thumbnail cache: bounded, oldest-first so repeated browsing
+        // stays fast without letting cached previews grow without limit.
+        freed += ThumbnailCache.trimDisk(context)
+
         // Filmstrip frames: one folder per source video, up to 600 JPEGs.
         File(context.cacheDir, "scrub").listFiles()?.forEach { folder ->
             if (folder.isDirectory && folder.lastModified() < oldWork) {

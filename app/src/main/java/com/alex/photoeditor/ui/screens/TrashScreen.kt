@@ -1,7 +1,6 @@
 package com.alex.photoeditor.ui.screens
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -506,10 +505,10 @@ private fun TrashRow(
 ) {
     val context = LocalContext.current
     val thumb by produceState<Bitmap?>(initialValue = null, row.appEntry?.storedPath, row.systemEntry?.path) {
-        value = withContext(Dispatchers.IO) {
+        value = runCatching {
             val path = row.appEntry?.storedPath ?: row.systemEntry?.path
-            path?.let { decodeImageFile(it, 256) }
-        }
+            path?.let { com.alex.photoeditor.core.ThumbnailCache.decodeFile(it, 320) }
+        }.getOrNull()
     }
     val apkIcon by produceState<Bitmap?>(initialValue = null, row.id) {
         value = withContext(Dispatchers.IO) { loadApkIcon(context, row) }
@@ -691,13 +690,4 @@ private fun CircleCheckToggle(
     }
 }
 
-/** Decodes a local image file as a small thumbnail, or null. */
-private fun decodeImageFile(path: String, maxSize: Int): Bitmap? {
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    BitmapFactory.decodeFile(path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSize) sample *= 2
-    return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
-}

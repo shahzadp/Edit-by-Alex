@@ -96,7 +96,7 @@ data class ScrubCopy(
 
     companion object {
         private const val FPS = 15
-        private const val LONG_SIDE = 480
+        private const val LONG_SIDE = 720
         private const val MAX_FRAMES = 600
         private const val META = "meta"
 
@@ -259,7 +259,7 @@ data class ScrubCopy(
                         )
                         if (small !== frame) frame.recycle()
                         FileOutputStream(File(folder, "$i.jpg")).use { out ->
-                            small.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                            small.compress(Bitmap.CompressFormat.JPEG, 92, out)
                         }
                         small.recycle()
                     }
@@ -359,7 +359,7 @@ data class ScrubCopy(
                             if (!target.isFile) {
                                 val bitmap = bitmapFrom(image, outW, outH)
                                 FileOutputStream(target).use { out ->
-                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
                                 }
                                 bitmap.recycle()
                             }
@@ -434,7 +434,7 @@ data class ScrubCopy(
                     val small = Bitmap.createScaledBitmap(frame, w, h, true)
                     if (small !== frame) frame.recycle()
                     FileOutputStream(File(folder, "$i.jpg")).use { out ->
-                        small.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        small.compress(Bitmap.CompressFormat.JPEG, 92, out)
                     }
                     small.recycle()
                     written++

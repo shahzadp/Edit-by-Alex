@@ -772,26 +772,23 @@ object MediaStoreRepository {
     }
 
     /**
-     * Decodes a small thumbnail for grid tiles, or the album art for audio.
+     * Decodes a sharp, cached thumbnail for grid tiles, folder covers and audio
+     * art. [size] is the long edge in device pixels.
      *
-     * `ContentResolver.loadThumbnail` (API 29+) handles every media type and
-     * does its own scaling; older versions fall back to the legacy thumbnail
-     * tables for images and videos, and to null for audio.
+     * [ThumbnailCache] decodes from the real file with high-quality downsampling
+     * (or asks the video decoder to scale directly) and keeps both a disk and
+     * memory cache, so tiles are crisp and repeat visits are instant.
+     * Provider-generated thumbnails remain as a fallback for files we cannot
+     * read directly.
      */
     @Suppress("DEPRECATION")
     suspend fun loadThumbnail(context: Context, item: MediaItem, size: Int): Bitmap? =
         withContext(Dispatchers.IO) {
+            if (isSvgItem(item)) {
+                return@withContext decodeSvgFrom(context, item, maxOf(256, size))
+            }
+            ThumbnailCache.load(context, item, size)?.let { return@withContext it }
             runCatching {
-                if (isSvgItem(item)) {
-                    return@withContext decodeSvgFrom(context, item, 256)
-                }
-                // A freshly saved video often has no MediaStore thumbnail yet,
-                // and the placeholder MediaStore returns is solid green. Read
-                // an actual frame from the file instead — it always matches.
-                if (item.kind == MediaKind.VIDEO) {
-                    val frame = videoFrame(context, item, size)
-                    if (frame != null) return@withContext frame
-                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val bitmap = context.contentResolver.loadThumbnail(
                         item.uri,
@@ -818,30 +815,6 @@ object MediaStoreRepository {
                 }
             }.getOrNull()
         }
-
-    /** Decodes a real frame from a video, scaled for a grid tile. */
-    private fun videoFrame(context: android.content.Context, item: MediaItem, size: Int): android.graphics.Bitmap? {
-        val retriever = android.media.MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, item.uri)
-            val raw = retriever.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: return null
-            if (raw.width <= size && raw.height <= size) raw
-            else {
-                val k = size.toFloat() / maxOf(raw.width, raw.height)
-                val scaled = android.graphics.Bitmap.createScaledBitmap(
-                    raw, (raw.width * k).toInt().coerceAtLeast(1),
-                    (raw.height * k).toInt().coerceAtLeast(1), true
-                )
-                if (scaled !== raw) raw.recycle()
-                scaled
-            }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            retriever.release()
-        }
-    }
 
     /**
      * Decodes a full-size image for the viewer, downsampled to [maxEdge] and

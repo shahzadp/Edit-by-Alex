@@ -53,11 +53,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -92,26 +94,39 @@ internal fun TrashPreviewOverlay(
     BackHandler(onBack = onClose)
 
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    // Measured chrome heights keep tall previews inside the clear stage, never
+    // behind the title at the top or the Restore/Delete buttons at the bottom.
+    var topBarHeight by remember { mutableStateOf(0.dp) }
+    var bottomBarHeight by remember { mutableStateOf(0.dp) }
+    val density = androidx.compose.ui.platform.LocalDensity.current
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Preview area
-        when (row.kind) {
-            MediaKind.IMAGE -> ImagePreview(row)
-            MediaKind.VIDEO -> VideoPreview(row, onOpenWith = { openWith(context, row) })
-            MediaKind.AUDIO -> AudioPreview(row)
-            MediaKind.DOCUMENT, MediaKind.APK, null ->
-                NonMediaPreview(row, onOpenWith = { openWith(context, row) })
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = topBarHeight, bottom = bottomBarHeight)
+                .clipToBounds()
+        ) {
+            when (row.kind) {
+                MediaKind.IMAGE -> ImagePreview(row)
+                MediaKind.VIDEO -> VideoPreview(row, onOpenWith = { openWith(context, row) })
+                MediaKind.AUDIO -> AudioPreview(row)
+                MediaKind.DOCUMENT, MediaKind.APK, null ->
+                    NonMediaPreview(row, onOpenWith = { openWith(context, row) })
+            }
         }
 
         // Top scrim
         Row(
             modifier = Modifier
+                .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .background(Color.Black.copy(alpha = 0.65f))
+                .onGloballyPositioned { topBarHeight = with(density) { it.size.height.toDp() } }
                 .padding(horizontal = 4.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -144,6 +159,7 @@ internal fun TrashPreviewOverlay(
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .background(Color.Black.copy(alpha = 0.65f))
+                .onGloballyPositioned { bottomBarHeight = with(density) { it.size.height.toDp() } }
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
